@@ -1,0 +1,26 @@
+# Core Web & API
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+python-multipart>=0.0.12
+pydantic>=2.9.0,<3.0.0
+psutil>=6.0.0
+
+# Core Deep Learning Detector (YOLOv8 trained weights)
+ultralytics>=8.3.0
+torch>=2.2.0
+torchvision>=0.17.0
+
+# Vision, Inpainting & Smart Text Rendering
+opencv-python-headless>=4.10.0
+pillow>=10.4.0
+numpy>=1.26.0,<2.3.0
+
+# Multi-Language OCR Engines
+manga-ocr>=0.1.14
+easyocr>=1.7.2
+
+# Machine Translation (Batch Online + Optional Offline MarianMT)
+deep-translator>=1.11.4
+transformers>=4.45.0
+sentencepiece>=0.2.0
+sacremoses>=0.1.1

@@ -1,0 +1,250 @@
+"""Phase 6 Automated End-to-End OOD Benchmark Script.
+
+Runs the real Comic Bubble Translator pipeline across a folder of Out-of-Distribution (OOD)
+comic pages, comparing available trained models (e.g., exp4_yolov8s vs exp2_yolov8n) and
+exporting per-image & aggregated latency/memory CSV reports for Technical Report Chapter 8.
+
+Example usage:
+    app\\.venv\\Scripts\\python.exe app\\scripts\\benchmark_phase6.py ^
+        --input-dir app\\assets\\samples ^
+        --output-dir app\\scripts\\outputs ^
+        --save-outputs
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import statistics
+import sys
+from pathlib import Path
+from typing import Dict, List
+
+from PIL import Image
+
+APP_DIR = Path(__file__).resolve().parent.parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from backend.config import DEFAULT_CONF_THRESHOLD, SAMPLES_DIR
+from backend.services.detector import detector_service
+from backend.services.pipeline import decode_image_b64, run_detect_only, run_full_translation
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def infer_source_lang(path: Path, default_lang: str) -> str:
+    name = path.stem.lower()
+    if any(k in name for k in ("manga", "_jp", "-jp", "japanese")):
+        return "ja"
+    if any(k in name for k in ("manhwa", "webtoon", "_kr", "-kr", "korean")):
+        return "ko"
+    if any(k in name for k in ("manhua", "_zh", "-zh", "_cn", "chinese")):
+        return "zh"
+    if any(k in name for k in ("comic", "_en", "-en", "western", "english")):
+        return "en"
+    return default_lang
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Phase 6 End-to-End Computational & OOD Benchmark")
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        default=SAMPLES_DIR,
+        help="Folder containing OOD comic pages (.png/.jpg/.webp).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=APP_DIR / "scripts" / "outputs",
+        help="Output folder for phase6_e2e_benchmark.csv and summary CSV.",
+    )
+    parser.add_argument(
+        "--models",
+        nargs="*",
+        default=None,
+        help="Specific model IDs to benchmark (default: all available models in app/models/).",
+    )
+    parser.add_argument(
+        "--source-lang",
+        default="auto",
+        choices=["auto", "ja", "ko", "zh", "en"],
+        help="Source language ('auto' infers from filename prefix).",
+    )
+    parser.add_argument("--default-lang", default="en", choices=["ja", "ko", "zh", "en"])
+    parser.add_argument("--target-lang", default="id", choices=["id", "en"])
+    parser.add_argument("--conf", type=float, default=DEFAULT_CONF_THRESHOLD)
+    parser.add_argument("--no-edge-filter", action="store_true")
+    parser.add_argument("--translator", default="google", choices=["google", "marian_local"])
+    parser.add_argument("--detect-only", action="store_true", help="Benchmark detector only without OCR/MT.")
+    parser.add_argument("--save-outputs", action="store_true", help="Save translated & debug PNGs for visual inspection.")
+    args = parser.parse_args()
+
+    available, _, _ = detector_service.scan_models()
+    if not available:
+        print(
+            "[ERROR] Tidak ada file .pt ditemukan di app/models/. "
+            "Unduh exp4_yolov8s_best.pt (dan exp2_yolov8n_best.pt) terlebih dahulu."
+        )
+        sys.exit(1)
+
+    target_models = args.models if args.models else [m.id for m in available]
+    images = sorted(p for p in args.input_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+    if not images:
+        print(f"[ERROR] Tidak ada gambar ditemukan di {args.input_dir}")
+        sys.exit(1)
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    rows: List[Dict[str, object]] = []
+
+    print(f"Benchmarking {len(images)} image(s) across {len(target_models)} model(s): {target_models}")
+
+    for model_id in target_models:
+        print(f"\n=== Model: {model_id} (warmup...) ===")
+        # 1 warmup detection pass on first image to exclude cold model load time
+        first_img = Image.open(images[0]).convert("RGB")
+        run_detect_only(
+            first_img,
+            model_id=model_id,
+            conf_threshold=args.conf,
+            filter_edge_banners=not args.no_edge_filter,
+        )
+
+        for img_path in images:
+            pil_img = Image.open(img_path).convert("RGB")
+            src_lang = (
+                infer_source_lang(img_path, args.default_lang)
+                if args.source_lang == "auto"
+                else args.source_lang
+            )
+
+            if args.detect_only:
+                det_res = run_detect_only(
+                    pil_img,
+                    model_id=model_id,
+                    conf_threshold=args.conf,
+                    filter_edge_banners=not args.no_edge_filter,
+                    source_lang=src_lang,
+                )
+                row = {
+                    "model_id": det_res.model_used,
+                    "device": det_res.device,
+                    "image": img_path.name,
+                    "width": det_res.image_width,
+                    "height": det_res.image_height,
+                    "source_lang": src_lang,
+                    "target_lang": args.target_lang,
+                    "translator_engine": "none",
+                    "bubbles_detected": len(det_res.bubbles),
+                    "bubbles_translated": 0,
+                    "bubbles_skipped": 0,
+                    "filtered_nested": det_res.bubbles_filtered_nested,
+                    "filtered_edge": det_res.bubbles_filtered_edge,
+                    "detect_ms": det_res.detect_ms,
+                    "ocr_ms": 0.0,
+                    "translate_ms": 0.0,
+                    "inpaint_ms": 0.0,
+                    "render_ms": 0.0,
+                    "total_ms": det_res.detect_ms,
+                    "memory_mb": 0.0,
+                }
+                if args.save_outputs:
+                    vis_dir = args.output_dir / "visuals" / model_id
+                    vis_dir.mkdir(parents=True, exist_ok=True)
+                    decode_image_b64(det_res.debug_image_b64).save(vis_dir / f"{img_path.stem}_debug.png")
+            else:
+                res = run_full_translation(
+                    pil_img,
+                    source_lang=src_lang,
+                    target_lang=args.target_lang,
+                    model_id=model_id,
+                    conf_threshold=args.conf,
+                    filter_edge_banners=not args.no_edge_filter,
+                    translator_engine=args.translator,
+                )
+                t = res.telemetry
+                row = {
+                    "model_id": t.model_used,
+                    "device": t.device,
+                    "image": img_path.name,
+                    "width": t.image_width,
+                    "height": t.image_height,
+                    "source_lang": src_lang,
+                    "target_lang": args.target_lang,
+                    "translator_engine": t.translator_engine,
+                    "bubbles_detected": t.bubbles_detected,
+                    "bubbles_translated": t.bubbles_translated,
+                    "bubbles_skipped": t.bubbles_skipped,
+                    "filtered_nested": t.bubbles_filtered_nested,
+                    "filtered_edge": t.bubbles_filtered_edge,
+                    "detect_ms": t.detect_ms,
+                    "ocr_ms": t.ocr_ms,
+                    "translate_ms": t.translate_ms,
+                    "inpaint_ms": t.inpaint_ms,
+                    "render_ms": t.render_ms,
+                    "total_ms": t.total_ms,
+                    "memory_mb": t.memory_mb,
+                }
+                if args.save_outputs:
+                    vis_dir = args.output_dir / "visuals" / model_id
+                    vis_dir.mkdir(parents=True, exist_ok=True)
+                    decode_image_b64(res.translated_image_b64).save(vis_dir / f"{img_path.stem}_translated.png")
+                    decode_image_b64(res.debug_image_b64).save(vis_dir / f"{img_path.stem}_debug.png")
+                    decode_image_b64(res.inpainted_image_b64).save(vis_dir / f"{img_path.stem}_inpainted.png")
+
+            rows.append(row)
+            print(
+                f"  [{img_path.name} | {src_lang}->{args.target_lang}] "
+                f"bubbles={row['bubbles_detected']} | "
+                f"det={row['detect_ms']}ms ocr={row['ocr_ms']}ms "
+                f"mt={row['translate_ms']}ms inp={row['inpaint_ms']}ms "
+                f"ren={row['render_ms']}ms | total={row['total_ms']}ms"
+            )
+
+    # Save detailed CSV
+    detail_csv = args.output_dir / "phase6_e2e_benchmark.csv"
+    fieldnames = list(rows[0].keys())
+    with detail_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    # Save aggregated summary per model
+    summary_rows = []
+    for model_id in target_models:
+        m_rows = [r for r in rows if r["model_id"] == model_id]
+        if not m_rows:
+            continue
+
+        def _mean(col: str) -> float:
+            return round(statistics.mean(float(r[col]) for r in m_rows), 2)
+
+        summary_rows.append(
+            {
+                "model_id": model_id,
+                "device": m_rows[0]["device"],
+                "num_pages": len(m_rows),
+                "avg_bubbles": _mean("bubbles_detected"),
+                "mean_detect_ms": _mean("detect_ms"),
+                "mean_ocr_ms": _mean("ocr_ms"),
+                "mean_translate_ms": _mean("translate_ms"),
+                "mean_inpaint_ms": _mean("inpaint_ms"),
+                "mean_render_ms": _mean("render_ms"),
+                "mean_total_ms": _mean("total_ms"),
+                "peak_memory_mb": round(max(float(r["memory_mb"]) for r in m_rows), 1),
+            }
+        )
+
+    summary_csv = args.output_dir / "phase6_summary.csv"
+    with summary_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(summary_rows)
+
+    print(f"\n[DONE] Detail CSV : {detail_csv}")
+    print(f"[DONE] Summary CSV: {summary_csv}")
+
+
+if __name__ == "__main__":
+    main()

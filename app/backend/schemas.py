@@ -1,0 +1,118 @@
+"""Pydantic API schemas for requests, responses, bubbles, and real-time telemetry."""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class ModelInfo(BaseModel):
+    id: str
+    name: str
+    short_name: str
+    filename: str
+    mode_label: str
+    imgsz: int = 640
+    available: bool
+    file_size_mb: Optional[float] = None
+    description: str = ""
+    metrics: Dict[str, float] = Field(default_factory=dict)
+
+
+class HealthResponse(BaseModel):
+    status: str
+    device: str
+    ready_for_inference: bool
+    active_default: Optional[str] = None
+    available_models: List[ModelInfo] = Field(default_factory=list)
+    all_models: List[ModelInfo] = Field(default_factory=list)
+    models_dir: str
+    versions: Dict[str, str] = Field(default_factory=dict)
+
+
+class BubbleResult(BaseModel):
+    id: int = Field(..., description="1-indexed reading order ID")
+    bbox: List[int] = Field(..., min_length=4, max_length=4, description="[x1, y1, x2, y2]")
+    confidence: float
+    ocr_text: str = ""
+    normalized_text: str = ""
+    translated_text: str = ""
+    skipped: bool = False
+    skip_reason: Optional[str] = None
+    is_dark_bubble: bool = False
+    bg_color: List[int] = Field(default_factory=lambda: [255, 255, 255], description="Estimated RGB background")
+    font_size_used: Optional[int] = None
+
+
+class TelemetryData(BaseModel):
+    detect_ms: float
+    ocr_ms: float
+    translate_ms: float
+    inpaint_ms: float
+    render_ms: float
+    total_ms: float
+    memory_mb: float
+    bubbles_detected: int
+    bubbles_translated: int
+    bubbles_skipped: int
+    bubbles_filtered_nested: int
+    bubbles_filtered_edge: int
+    model_used: str
+    device: str
+    image_width: int
+    image_height: int
+    translator_engine: str
+    cache_hits: int = 0
+
+
+class TranslateResponse(BaseModel):
+    translated_image_b64: str
+    inpainted_image_b64: str
+    debug_image_b64: str
+    bubbles: List[BubbleResult]
+    telemetry: TelemetryData
+
+
+class DetectOnlyResponse(BaseModel):
+    debug_image_b64: str
+    bubbles: List[BubbleResult]
+    detect_ms: float
+    bubbles_filtered_nested: int
+    bubbles_filtered_edge: int
+    model_used: str
+    device: str
+    image_width: int
+    image_height: int
+
+
+class RerenderBubbleInput(BaseModel):
+    id: int
+    bbox: List[int] = Field(..., min_length=4, max_length=4)
+    translated_text: str = ""
+    skipped: bool = False
+    is_dark_bubble: bool = False
+    bg_color: List[int] = Field(default_factory=lambda: [255, 255, 255])
+
+
+class RerenderRequest(BaseModel):
+    inpainted_image_b64: str
+    bubbles: List[RerenderBubbleInput]
+
+
+class RerenderResponse(BaseModel):
+    translated_image_b64: str
+    render_ms: float
+    font_sizes: Dict[int, int] = Field(default_factory=dict)
+
+
+class SampleInfo(BaseModel):
+    id: str
+    title: str
+    domain: str
+    source_lang: str
+    target_lang: str
+    filename: str
+    description: str
+    available: bool
+    url: str

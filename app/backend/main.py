@@ -1,0 +1,246 @@
+"""FastAPI Entrypoint for Multi-Domain Comic Bubble Translator Application."""
+
+from __future__ import annotations
+
+import io
+import platform
+from importlib import metadata as pkg_metadata
+from typing import List, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from backend.config import (
+    DEFAULT_CONF_THRESHOLD,
+    FRONTEND_DIST_DIR,
+    MAX_CONF_THRESHOLD,
+    MAX_IMAGE_BYTES,
+    MAX_IMAGE_SIDE,
+    MIN_CONF_THRESHOLD,
+    MODELS_DIR,
+    SAMPLE_GALLERY,
+    SAMPLES_DIR,
+    SUPPORTED_SOURCE_LANGS,
+    SUPPORTED_TARGET_LANGS,
+    SUPPORTED_TRANSLATOR_ENGINES,
+)
+from backend.schemas import (
+    DetectOnlyResponse,
+    HealthResponse,
+    RerenderRequest,
+    RerenderResponse,
+    SampleInfo,
+    TranslateResponse,
+)
+from backend.services.detector import ModelNotFoundError, detector_service
+from backend.services.pipeline import run_detect_only, run_full_translation, run_instant_rerender
+from backend.services.translator import TranslationError
+
+
+def _pkg_version(name: str) -> str:
+    try:
+        return pkg_metadata.version(name)
+    except pkg_metadata.PackageNotFoundError:
+        return "not-installed"
+
+
+def _load_uploaded_image(raw_bytes: bytes) -> Image.Image:
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="File gambar kosong.")
+    if len(raw_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Ukuran gambar melebihi batas {MAX_IMAGE_BYTES // (1024 * 1024)} MB.",
+        )
+    try:
+        img = Image.open(io.BytesIO(raw_bytes))
+        img = ImageOps.exif_transpose(img).convert("RGB")
+    except (UnidentifiedImageError, OSError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Format gambar tidak valid (gunakan JPG, PNG, atau WEBP): {exc}",
+        ) from exc
+
+    # Guard against ultra-huge canvases while preserving aspect ratio
+    if max(img.width, img.height) > MAX_IMAGE_SIDE:
+        scale = MAX_IMAGE_SIDE / float(max(img.width, img.height))
+        new_size = (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
+        img = img.resize(new_size, Image.Resampling.LANCZOS)
+    return img
+
+
+def _validate_conf(conf: float) -> float:
+    return max(MIN_CONF_THRESHOLD, min(MAX_CONF_THRESHOLD, float(conf)))
+
+
+app = FastAPI(
+    title="Multi-Domain Comic Bubble Translator API",
+    description=(
+        "End-to-End Deep Learning Web Application (COMP6826001) — "
+        "Trained YOLOv8 Speech Bubble Detector + Multi-Language OCR + Batch MT + "
+        "Bubble-Aware Telea Inpainting + Smart Comic Text Rendering."
+    ),
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/health", response_model=HealthResponse, tags=["System"])
+def health_check() -> HealthResponse:
+    available, all_models, active_default = detector_service.scan_models()
+    versions = {
+        "python": platform.python_version(),
+        "fastapi": _pkg_version("fastapi"),
+        "ultralytics": _pkg_version("ultralytics"),
+        "torch": _pkg_version("torch"),
+        "opencv": _pkg_version("opencv-python-headless"),
+        "pillow": _pkg_version("pillow"),
+    }
+    return HealthResponse(
+        status="ok" if available else "weights_missing",
+        device=detector_service.get_device(),
+        ready_for_inference=len(available) > 0,
+        active_default=active_default,
+        available_models=available,
+        all_models=all_models,
+        models_dir=str(MODELS_DIR),
+        versions=versions,
+    )
+
+
+@app.post("/api/models/reload", response_model=HealthResponse, tags=["System"])
+def reload_models() -> HealthResponse:
+    detector_service.reload_models()
+    return health_check()
+
+
+@app.get("/api/samples", response_model=List[SampleInfo], tags=["Samples"])
+def list_samples() -> List[SampleInfo]:
+    items: List[SampleInfo] = []
+    for item in SAMPLE_GALLERY:
+        path = SAMPLES_DIR / item["filename"]
+        items.append(
+            SampleInfo(
+                id=item["id"],
+                title=item["title"],
+                domain=item["domain"],
+                source_lang=item["source_lang"],
+                target_lang=item["target_lang"],
+                filename=item["filename"],
+                description=item["description"],
+                available=path.is_file(),
+                url=f"/api/samples/{item['id']}/image",
+            )
+        )
+    return items
+
+
+@app.get("/api/samples/{sample_id}/image", tags=["Samples"])
+def get_sample_image(sample_id: str) -> FileResponse:
+    entry = next((s for s in SAMPLE_GALLERY if s["id"] == sample_id), None)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"Sampel '{sample_id}' tidak ditemukan.")
+    path = SAMPLES_DIR / entry["filename"]
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"File sampel belum tersedia: {entry['filename']}")
+    return FileResponse(path, media_type="image/png", filename=entry["filename"])
+
+
+@app.post("/api/detect-only", response_model=DetectOnlyResponse, tags=["Inference"])
+async def detect_only(
+    file: UploadFile = File(...),
+    model_id: Optional[str] = Form(default=None),
+    conf_threshold: float = Form(default=DEFAULT_CONF_THRESHOLD),
+    filter_edge_banners: bool = Form(default=True),
+    source_lang: str = Form(default="ja"),
+) -> DetectOnlyResponse:
+    if source_lang not in SUPPORTED_SOURCE_LANGS:
+        raise HTTPException(status_code=400, detail=f"Bahasa sumber tidak didukung: {source_lang}")
+    raw = await file.read()
+    image = _load_uploaded_image(raw)
+    try:
+        return run_detect_only(
+            image=image,
+            model_id=model_id,
+            conf_threshold=_validate_conf(conf_threshold),
+            filter_edge_banners=filter_edge_banners,
+            source_lang=source_lang,
+        )
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/translate", response_model=TranslateResponse, tags=["Inference"])
+async def translate_page(
+    file: UploadFile = File(...),
+    source_lang: str = Form(default="ja"),
+    target_lang: str = Form(default="id"),
+    model_id: Optional[str] = Form(default=None),
+    conf_threshold: float = Form(default=DEFAULT_CONF_THRESHOLD),
+    filter_edge_banners: bool = Form(default=True),
+    translator_engine: str = Form(default="google"),
+) -> TranslateResponse:
+    if source_lang not in SUPPORTED_SOURCE_LANGS:
+        raise HTTPException(status_code=400, detail=f"Bahasa sumber tidak didukung: {source_lang}")
+    if target_lang not in SUPPORTED_TARGET_LANGS:
+        raise HTTPException(status_code=400, detail=f"Bahasa target tidak didukung: {target_lang}")
+    if translator_engine not in SUPPORTED_TRANSLATOR_ENGINES:
+        raise HTTPException(status_code=400, detail=f"Engine terjemahan tidak didukung: {translator_engine}")
+
+    raw = await file.read()
+    image = _load_uploaded_image(raw)
+    try:
+        return run_full_translation(
+            image=image,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            model_id=model_id,
+            conf_threshold=_validate_conf(conf_threshold),
+            filter_edge_banners=filter_edge_banners,
+            translator_engine=translator_engine,
+        )
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except TranslationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/rerender", response_model=RerenderResponse, tags=["Inference"])
+def rerender_page(payload: RerenderRequest) -> RerenderResponse:
+    try:
+        return run_instant_rerender(
+            inpainted_image_b64=payload.inpainted_image_b64,
+            bubbles=payload.bubbles,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Gagal merender ulang gambar: {exc}") from exc
+
+
+# Serve built React frontend (single-server deployment on localhost & HF Spaces)
+if FRONTEND_DIST_DIR.is_dir():
+    assets_dir = FRONTEND_DIST_DIR / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @app.get("/", include_in_schema=False)
+    def serve_frontend_root() -> FileResponse:
+        return FileResponse(FRONTEND_DIST_DIR / "index.html")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_frontend_spa(full_path: str) -> FileResponse:
+        if full_path.startswith("api/") or full_path in {"docs", "redoc", "openapi.json"}:
+            raise HTTPException(status_code=404, detail="Endpoint tidak ditemukan.")
+        candidate = FRONTEND_DIST_DIR / full_path
+        if candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(FRONTEND_DIST_DIR / "index.html")

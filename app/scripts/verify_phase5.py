@@ -1,0 +1,207 @@
+"""Comprehensive verification suite for Phase 5 Comic Bubble Translator Application."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+import httpx
+from PIL import Image
+
+APP_DIR = Path(__file__).resolve().parent.parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from backend.config import SAMPLES_DIR
+from backend.main import app
+from backend.schemas import BubbleResult
+from backend.services.detector import (
+    RawDetection,
+    draw_debug_overlay,
+    filter_edge_banners,
+    sort_reading_order,
+    suppress_nested_boxes,
+)
+from backend.services.inpainting import inpainting_service
+from backend.services.ocr import is_meaningful_text, normalize_english_comic_text
+from backend.services.pipeline import decode_image_b64, encode_image_b64
+from backend.services.renderer import renderer_service
+
+
+def test_detector_postprocessing() -> None:
+    # 1. Nested-box containment suppression (IoS >= 0.80)
+    outer = RawDetection(100, 100, 300, 300, 0.92)
+    nested_sub = RawDetection(130, 210, 270, 285, 0.31)  # 100% inside outer -> must drop
+    sibling = RawDetection(340, 110, 500, 290, 0.86)     # distinct bubble -> must keep
+    kept, dropped = suppress_nested_boxes([nested_sub, outer, sibling])
+    assert len(kept) == 2 and dropped == 1, f"Expected 2 kept & 1 dropped, got {len(kept)}, {dropped}"
+
+    # 2. Edge-banner watermark filter (top/bottom 4% edge, flat AR > 5 or height < 4%)
+    banner_bottom = RawDetection(24, 1046, 656, 1074, 0.42)  # AR=22.5, bottom edge -> must drop
+    normal_top = RawDetection(70, 30, 320, 210, 0.91)        # height=16.7%, AR=1.39 -> must keep
+    kept_edge, dropped_edge = filter_edge_banners([banner_bottom, normal_top], img_w=680, img_h=1080)
+    assert len(kept_edge) == 1 and dropped_edge == 1, f"Edge filter failed: {len(kept_edge)}, {dropped_edge}"
+
+    # 3. Reading order: RTL for Manga ('ja'), LTR for Manhwa/Comic ('ko', 'en')
+    tr = RawDetection(500, 60, 690, 320, 0.95)
+    tl = RawDetection(65, 75, 245, 315, 0.94)
+    br = RawDetection(420, 560, 610, 770, 0.93)
+    bl = RawDetection(70, 565, 255, 770, 0.91)
+
+    rtl = sort_reading_order([bl, tl, br, tr], source_lang="ja")
+    assert [b.x1 for b in rtl] == [500, 65, 420, 70], f"RTL order mismatch: {[b.x1 for b in rtl]}"
+
+    ltr = sort_reading_order([bl, tl, br, tr], source_lang="en")
+    assert [b.x1 for b in ltr] == [65, 500, 70, 420], f"LTR order mismatch: {[b.x1 for b in ltr]}"
+    print("[PASS] Detector post-processing (nested IoS, edge-banner filter, RTL/LTR reading order)")
+
+
+def test_ocr_helpers() -> None:
+    assert not is_meaningful_text("")
+    assert not is_meaningful_text("   ... !? — ")
+    assert is_meaningful_text("今日こそ決着をつけるぞ！")
+    assert is_meaningful_text("잠깐만!")
+    assert is_meaningful_text("HOLD ON!")
+
+    norm = normalize_english_comic_text("HOLD ON! I'M CALLING THE FBI RIGHT NOW!")
+    assert norm == "Hold on! I'm calling the FBI right now!", f"Unexpected normalization: {norm}"
+    print("[PASS] OCR text helpers (empty-OCR fail-safe + ALL-CAPS normalization)")
+
+
+async def _verify_api_and_rerender(clean_img: Image.Image, bubbles: list[BubbleResult]) -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Verify /api/rerender
+        inpainted_b64 = encode_image_b64(clean_img)
+        resp = await client.post(
+            "/api/rerender",
+            json={
+                "inpainted_image_b64": inpainted_b64,
+                "bubbles": [
+                    {
+                        "id": b.id,
+                        "bbox": b.bbox,
+                        "translated_text": b.translated_text + " (Edited)" if not b.skipped else "",
+                        "skipped": b.skipped,
+                        "is_dark_bubble": b.is_dark_bubble,
+                        "bg_color": b.bg_color,
+                    }
+                    for b in bubbles
+                ],
+            },
+        )
+        assert resp.status_code == 200, f"/api/rerender failed: {resp.text}"
+        payload = resp.json()
+        decoded = decode_image_b64(payload["translated_image_b64"])
+        assert decoded.size == clean_img.size
+        print(f"[PASS] POST /api/rerender -> {payload['render_ms']}ms, valid PNG {decoded.size}")
+
+        # 2. Health check
+        h = await client.get("/api/health")
+        assert h.status_code == 200, f"/api/health failed: {h.text}"
+        h_json = h.json()
+        assert "device" in h_json and "all_models" in h_json and "versions" in h_json
+        print(
+            f"[PASS] GET /api/health -> status={h_json['status']}, device={h_json['device']}, "
+            f"available_models={[m['id'] for m in h_json['available_models']]}"
+        )
+
+        # 3. Samples endpoint
+        s = await client.get("/api/samples")
+        assert s.status_code == 200
+        samples = s.json()
+        assert len(samples) == 3 and all(item["available"] for item in samples), f"Samples incomplete: {samples}"
+        img_resp = await client.get(samples[0]["url"])
+        assert img_resp.status_code == 200 and img_resp.headers["content-type"].startswith("image/")
+        print(f"[PASS] GET /api/samples -> {len(samples)} built-in samples verified")
+
+        # 4. Detect-only behavior check
+        with (SAMPLES_DIR / "sample_comic_en.png").open("rb") as f:
+            d = await client.post("/api/detect-only", files={"file": ("sample_comic_en.png", f, "image/png")})
+        if h_json["ready_for_inference"]:
+            assert d.status_code == 200, f"/api/detect-only failed: {d.text}"
+            print(f"[PASS] POST /api/detect-only -> {len(d.json()['bubbles'])} bubbles in {d.json()['detect_ms']}ms")
+        else:
+            assert d.status_code == 503, f"Expected 503 when weights missing, got {d.status_code}"
+            print("[PASS] POST /api/detect-only gracefully returns 503 with weight-placement guidance")
+
+        # 5. Frontend static serving check (when built)
+        root = await client.get("/")
+        assert root.status_code == 200 and "Comic Bubble Translator" in root.text
+        print("[PASS] GET / serves built React frontend (dist/index.html)")
+
+
+def test_inpainting_rendering_and_api() -> None:
+    sample_path = SAMPLES_DIR / "sample_manhwa_kr.png"
+    assert sample_path.is_file(), f"Missing sample image: {sample_path}"
+    img = Image.open(sample_path).convert("RGB")
+
+    bubbles = [
+        BubbleResult(
+            id=1,
+            bbox=[70, 88, 515, 232],
+            confidence=0.96,
+            ocr_text="잠깐만! 여기는 너무 위험해!",
+            translated_text="Tunggu sebentar! Di sini terlalu berbahaya!",
+            skipped=False,
+        ),
+        BubbleResult(
+            id=2,
+            bbox=[145, 385, 610, 535],
+            confidence=0.94,
+            ocr_text="걱정 마, 내가 끝까지 지켜줄게.",
+            translated_text="Jangan khawatir, aku akan melindungimu sampai akhir.",
+            skipped=False,
+        ),
+        BubbleResult(
+            id=3,
+            bbox=[85, 690, 595, 845],
+            confidence=0.91,
+            ocr_text="그 순간, 세상의 모든 것이 완전히 변하기 시작했다.",
+            translated_text="Pada saat itu, segala sesuatu di dunia mulai berubah sepenuhnya.",
+            skipped=False,
+        ),
+        BubbleResult(
+            id=4,
+            bbox=[20, 20, 60, 60],
+            confidence=0.31,
+            ocr_text="...",
+            translated_text="",
+            skipped=True,
+            skip_reason="empty_or_non_alphanumeric_ocr",
+        ),
+    ]
+
+    clean_img, bg_meta, inpaint_ms = inpainting_service.inpaint_bubbles(img, bubbles)
+    assert clean_img.size == img.size
+    assert bg_meta[1].is_dark_bubble is False, "Light bubble #1 misclassified as dark"
+    assert bg_meta[3].is_dark_bubble is True, "Dark bubble #3 misclassified as light"
+    assert bg_meta[1].pixels_inpainted > 0, "No text strokes masked in bubble #1"
+    assert bg_meta[3].pixels_inpainted > 0, "No text strokes masked in dark bubble #3"
+    assert bg_meta[4].pixels_inpainted == 0, "Skipped bubble #4 must NOT be inpainted"
+
+    for b in bubbles:
+        b.bg_color = bg_meta[b.id].bg_color_rgb
+        b.is_dark_bubble = bg_meta[b.id].is_dark_bubble
+
+    rendered_img, font_sizes, render_ms = renderer_service.render_bubbles(clean_img, bubbles)
+    assert rendered_img.size == img.size
+    assert set(font_sizes.keys()) == {1, 2, 3}, f"Unexpected rendered font sizes: {font_sizes}"
+
+    debug_img = draw_debug_overlay(img, bubbles)
+    assert debug_img.size == img.size
+    print(f"[PASS] Inpainting ({inpaint_ms}ms) & Rendering ({render_ms}ms, fonts={font_sizes})")
+
+    asyncio.run(_verify_api_and_rerender(clean_img, bubbles))
+
+
+def main() -> None:
+    test_detector_postprocessing()
+    test_ocr_helpers()
+    test_inpainting_rendering_and_api()
+    print("\n=== ALL PHASE 5 VERIFICATION CHECKS PASSED ===")
+
+
+if __name__ == "__main__":
+    main()
