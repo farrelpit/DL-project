@@ -1,0 +1,24 @@
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+app/.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+app/frontend/node_modules/
+app/frontend/dist/
+*.log
+
+# Model weights (large binary files — keep exp4/exp2 locally or via Git LFS on HF Spaces)
+app/models/*.onnx
+
+# Runtime caches & temporary outputs
+.cache/
+app/scripts/outputs/
+*.csv.tmp
+.DS_Store
+Thumbs.db
