@@ -26,7 +26,7 @@ Kalian **tidak perlu memilih sel satu per satu** — cukup klik **`Runtime → R
    - *Pengaman:* `Cell 0.1` Part 2 otomatis menolak jalan jika shortcut belum dipasang (tidak akan membuat folder kosong baru).
 3. **Keduanya:** Di Colab pilih **Runtime → Change runtime type → T4 GPU**.
 
-*(Jika `/MyDrive/DL_Comic_Detector/` masih berisi `outputs/` lama dari 3 dataset sebelumnya, ubah `ARCHIVE_LEGACY_MULTIDOMAIN_RUN = True` di `Cell 0.1` Part 1 sekali saja pada Run All #1, lalu kembalikan ke `False`.)*
+*(Otomatis aman untuk Drive lama: pada `Run All` #1 di Part 1, `ARCHIVE_LEGACY_MULTIDOMAIN_RUN = True` otomatis memindahkan hasil 3-dataset lama sekali saja ke `archive_legacy_multidomain/` tanpa menghapus `data/raw/` lama maupun arsip sebelumnya.)*
 
 ---
 
