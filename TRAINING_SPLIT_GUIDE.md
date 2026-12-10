@@ -30,20 +30,30 @@ Kalian **tidak perlu memilih sel satu per satu** — cukup klik **`Runtime → R
 
 ---
 
-## 3. Urutan `Runtime → Run All` (Dari Awal Sampai Selesai)
+## 3. Mana yang Bisa Barengan (Paralel) & Urutan `Runtime → Run All`
 
-1. **Part 1 — klik `Run All` #1:**
-   - Menjalankan Preprocessing & EDA (`Cell 1.1`–`1.6`) lalu melatih **`exp0_baseline`**.
+| Tahap | Bisa Barengan? | Part 1 (`manwga_train_part1.ipynb`) | Part 2 (`manwga_train_part2.ipynb`) | Syarat Mulai |
+| :--- | :---: | :--- | :--- | :--- |
+| **Tahap 0** | **Tidak** (Part 1 dulu) | Preprocessing & EDA (`Cell 1.1`–`1.6`) | *(Tunggu `Cell 1.6` `[PASS]`)* | Mulai pertama kali |
+| **Gelombang 1** | **BISA BARENGAN** | `exp0_baseline` | `exp1_augmentation` | Setelah `Cell 1.6` Part 1 `[PASS]` |
+| **Gelombang 2** | **Tidak** (Part 2 saja) | *(Selesai `exp0`, tunggu `exp2`)* | `exp2_color_invariant` | Setelah **`exp0` & `exp1`** `COMPLETED` |
+| **Gelombang 3** | **BISA BARENGAN** | `exp3_highres` (1024px) | `exp4_architecture` (`yolov8s`) | Setelah **`exp2`** `COMPLETED` |
+| **Tahap Akhir** | **Tidak** (1 sesi GPU) | Evaluasi & Benchmark (`Cell 3.1`–`3.5`) | *(Selesai)* | Setelah **5/5 eksperimen** `COMPLETED` |
+
+### Cara Jalankan (Cukup Klik `Runtime → Run All`)
+
+1. **Part 1 — klik `Run All` #1** *(mulai sendiri dulu)*:
+   - Menjalankan Preprocessing & EDA (`Cell 1.1`–`1.6`) lalu otomatis lanjut melatih **`exp0_baseline`**.
    - `exp3_highres` dan Evaluasi Akhir otomatis **`[WAIT]`** (rapi tanpa error).
-   - *Begitu `Cell 1.6` mencetak `[PASS]`, Part 2 sudah boleh langsung mulai!*
-2. **Part 2 — klik `Run All` #1** *(setelah `Cell 1.6` Part 1 `[PASS]`)*:
-   - Melatih **`exp1_augmentation`** (paralel dengan `exp0` Part 1).
-   - Jika saat `exp1` selesai `exp0` Part 1 **sudah selesai**, Part 2 otomatis lanjut melatih **`exp2_color_invariant` → `exp4_architecture`** dalam 1 klik!
-   - Jika `exp0` Part 1 belum selesai, `exp2` & `exp4` otomatis **`[WAIT]`** → nanti begitu `exp0` selesai, Part 2 tinggal klik **`Run All` #2** (`exp1` otomatis `[SKIP]`, lanjut `exp2` → `exp4`).
-3. **Part 1 — klik `Run All` #2** *(setelah `exp2` di Part 2 `COMPLETED`)*:
-   - Preprocessing, EDA, & `exp0` semuanya otomatis **`[SKIP]`**.
-   - Langsung melatih **`exp3_highres`** (paralel dengan `exp4` Part 2).
-   - Jika `exp4` Part 2 **sudah selesai**, Evaluasi Akhir (`Cell 3.1`–`3.5`) langsung jalan sampai **`[PASS]`**!
+   - **Sinyal Barengan #1:** Begitu `Cell 1.6` mencetak `[PASS]` *(tidak perlu tunggu `exp0` selesai!)*, **Part 2 langsung klik `Run All` #1 barengan dengan `exp0`**.
+2. **Part 2 — klik `Run All` #1** *(**BARENGAN** dengan `exp0` Part 1)*:
+   - Melatih **`exp1_augmentation`** bersamaan dengan `exp0` di Part 1.
+   - Jika saat `exp1` selesai `exp0` Part 1 **sudah selesai**, Part 2 otomatis lanjut melatih **`exp2_color_invariant` → `exp4_architecture`** dalam 1 klik.
+   - Jika `exp0` Part 1 belum selesai, `exp2` & `exp4` otomatis **`[WAIT]`** → begitu `exp0` selesai, Part 2 tinggal klik **`Run All` #2** (`exp1` otomatis `[SKIP]`, lanjut `exp2` → `exp4`).
+   - **Sinyal Barengan #2:** Begitu `exp2` mencetak `[DONE]` *(tidak perlu tunggu `exp4` selesai!)*, **Part 1 langsung klik `Run All` #2 barengan dengan `exp4`**.
+3. **Part 1 — klik `Run All` #2** *(**BARENGAN** dengan `exp4` Part 2)*:
+   - Preprocessing, EDA, & `exp0` semuanya otomatis **`[SKIP]`** → langsung melatih **`exp3_highres`** bersamaan dengan `exp4` di Part 2.
+   - Jika saat `exp3` selesai `exp4` Part 2 **sudah selesai**, Evaluasi Akhir (`Cell 3.1`–`3.5`) langsung jalan sampai **`[PASS]`**.
    - Jika `exp4` Part 2 masih berjalan, Evaluasi Akhir otomatis **`[WAIT]`** → begitu `exp4` selesai, Part 1 klik **`Run All` #3** (semua di atas `[SKIP]`, langsung jalan Evaluasi Akhir hingga **`[PASS]`**).
 
 ---
