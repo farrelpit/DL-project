@@ -1,0 +1,506 @@
+{
+  "dataset": "ManwgaSpeechBubble (harmonized nc=1: speech_bubble)",
+  "dataset_tag": "manwga_v1",
+  "global": {
+    "num_images": 24172,
+    "image_share_pct": 100.0,
+    "num_boxes": 100829,
+    "box_share_pct": 100.0,
+    "boxes_per_image": {
+      "mean": 4.1713,
+      "std": 3.1638,
+      "min": 1.0,
+      "p10": 1.0,
+      "p25": 2.0,
+      "median": 3.0,
+      "p75": 6.0,
+      "p90": 9.0,
+      "max": 22.0
+    },
+    "image_resolution": {
+      "width_px": {
+        "mean": 640.0,
+        "std": 0.0,
+        "min": 640.0,
+        "p10": 640.0,
+        "p25": 640.0,
+        "median": 640.0,
+        "p75": 640.0,
+        "p90": 640.0,
+        "max": 640.0
+      },
+      "height_px": {
+        "mean": 640.0,
+        "std": 0.0,
+        "min": 640.0,
+        "p10": 640.0,
+        "p25": 640.0,
+        "median": 640.0,
+        "p75": 640.0,
+        "p90": 640.0,
+        "max": 640.0
+      },
+      "aspect_ratio_wh": {
+        "mean": 1.0,
+        "std": 0.0,
+        "min": 1.0,
+        "p10": 1.0,
+        "p25": 1.0,
+        "median": 1.0,
+        "p75": 1.0,
+        "p90": 1.0,
+        "max": 1.0
+      },
+      "megapixels": {
+        "mean": 0.4096,
+        "std": 0.0,
+        "min": 0.4096,
+        "p10": 0.4096,
+        "p25": 0.4096,
+        "median": 0.4096,
+        "p75": 0.4096,
+        "p90": 0.4096,
+        "max": 0.4096
+      }
+    },
+    "color_characteristics": {
+      "images_sampled_for_hsv": 4200,
+      "mean_hsv_saturation": 13.61,
+      "pct_visually_bw_images": 68.17,
+      "pil_mode_counts": {
+        "RGB": 24172
+      }
+    },
+    "bbox_normalized_area": {
+      "mean": 0.0413,
+      "std": 0.0322,
+      "min": 0.0,
+      "p10": 0.013,
+      "p25": 0.0209,
+      "median": 0.0329,
+      "p75": 0.051,
+      "p90": 0.0796,
+      "max": 0.468
+    },
+    "bbox_pixel_area": {
+      "mean": 16904.8702,
+      "std": 13188.5571,
+      "min": 1.2503,
+      "p10": 5337.9891,
+      "p25": 8546.9645,
+      "median": 13456.0,
+      "p75": 20870.4678,
+      "p90": 32623.4022,
+      "max": 191680.1024
+    },
+    "bbox_pixel_aspect_ratio_wh": {
+      "mean": 1.7065,
+      "std": 2.9802,
+      "min": 0.0762,
+      "p10": 0.68,
+      "p25": 0.8411,
+      "median": 1.0526,
+      "p75": 1.7342,
+      "p90": 3.0846,
+      "max": 295.4998
+    },
+    "bbox_normalized_aspect_ratio_wh": {
+      "mean": 1.7065,
+      "std": 2.9802,
+      "min": 0.0762,
+      "p10": 0.68,
+      "p25": 0.8411,
+      "median": 1.0526,
+      "p75": 1.7342,
+      "p90": 3.0846,
+      "max": 295.4998
+    },
+    "bbox_orientation_pct": {
+      "horizontal": 41.75,
+      "square": 32.22,
+      "vertical": 26.02
+    },
+    "bbox_coco_size_bucket_pct": {
+      "large (>=96^2 px)": 71.36,
+      "medium (32^2-96^2 px)": 28.51,
+      "small (<32^2 px)": 0.12
+    }
+  },
+  "per_split": {
+    "train": {
+      "num_images": 22972,
+      "image_share_pct": 95.04,
+      "num_boxes": 95829,
+      "box_share_pct": 95.04,
+      "boxes_per_image": {
+        "mean": 4.1716,
+        "std": 3.1599,
+        "min": 1.0,
+        "p10": 1.0,
+        "p25": 2.0,
+        "median": 3.0,
+        "p75": 6.0,
+        "p90": 9.0,
+        "max": 22.0
+      },
+      "image_resolution": {
+        "width_px": {
+          "mean": 640.0,
+          "std": 0.0,
+          "min": 640.0,
+          "p10": 640.0,
+          "p25": 640.0,
+          "median": 640.0,
+          "p75": 640.0,
+          "p90": 640.0,
+          "max": 640.0
+        },
+        "height_px": {
+          "mean": 640.0,
+          "std": 0.0,
+          "min": 640.0,
+          "p10": 640.0,
+          "p25": 640.0,
+          "median": 640.0,
+          "p75": 640.0,
+          "p90": 640.0,
+          "max": 640.0
+        },
+        "aspect_ratio_wh": {
+          "mean": 1.0,
+          "std": 0.0,
+          "min": 1.0,
+          "p10": 1.0,
+          "p25": 1.0,
+          "median": 1.0,
+          "p75": 1.0,
+          "p90": 1.0,
+          "max": 1.0
+        },
+        "megapixels": {
+          "mean": 0.4096,
+          "std": 0.0,
+          "min": 0.4096,
+          "p10": 0.4096,
+          "p25": 0.4096,
+          "median": 0.4096,
+          "p75": 0.4096,
+          "p90": 0.4096,
+          "max": 0.4096
+        }
+      },
+      "color_characteristics": {
+        "images_sampled_for_hsv": 3000,
+        "mean_hsv_saturation": 10.57,
+        "pct_visually_bw_images": 75.0,
+        "pil_mode_counts": {
+          "RGB": 22972
+        }
+      },
+      "bbox_normalized_area": {
+        "mean": 0.0413,
+        "std": 0.0322,
+        "min": 0.0,
+        "p10": 0.013,
+        "p25": 0.0209,
+        "median": 0.0329,
+        "p75": 0.051,
+        "p90": 0.0797,
+        "max": 0.468
+      },
+      "bbox_pixel_area": {
+        "mean": 16930.2727,
+        "std": 13205.6753,
+        "min": 1.2503,
+        "p10": 5339.2703,
+        "p25": 8557.0138,
+        "median": 13490.0122,
+        "p75": 20887.488,
+        "p90": 32640.0,
+        "max": 191680.1024
+      },
+      "bbox_pixel_aspect_ratio_wh": {
+        "mean": 1.7075,
+        "std": 2.9936,
+        "min": 0.0762,
+        "p10": 0.6789,
+        "p25": 0.8401,
+        "median": 1.0513,
+        "p75": 1.7266,
+        "p90": 3.0833,
+        "max": 295.4998
+      },
+      "bbox_normalized_aspect_ratio_wh": {
+        "mean": 1.7075,
+        "std": 2.9936,
+        "min": 0.0762,
+        "p10": 0.6789,
+        "p25": 0.8401,
+        "median": 1.0513,
+        "p75": 1.7266,
+        "p90": 3.0833,
+        "max": 295.4998
+      },
+      "bbox_orientation_pct": {
+        "horizontal": 41.66,
+        "square": 32.19,
+        "vertical": 26.15
+      },
+      "bbox_coco_size_bucket_pct": {
+        "large (>=96^2 px)": 71.45,
+        "medium (32^2-96^2 px)": 28.42,
+        "small (<32^2 px)": 0.13
+      }
+    },
+    "valid": {
+      "num_images": 856,
+      "image_share_pct": 3.54,
+      "num_boxes": 3546,
+      "box_share_pct": 3.52,
+      "boxes_per_image": {
+        "mean": 4.1425,
+        "std": 3.261,
+        "min": 1.0,
+        "p10": 1.0,
+        "p25": 2.0,
+        "median": 3.0,
+        "p75": 6.0,
+        "p90": 9.0,
+        "max": 22.0
+      },
+      "image_resolution": {
+        "width_px": {
+          "mean": 640.0,
+          "std": 0.0,
+          "min": 640.0,
+          "p10": 640.0,
+          "p25": 640.0,
+          "median": 640.0,
+          "p75": 640.0,
+          "p90": 640.0,
+          "max": 640.0
+        },
+        "height_px": {
+          "mean": 640.0,
+          "std": 0.0,
+          "min": 640.0,
+          "p10": 640.0,
+          "p25": 640.0,
+          "median": 640.0,
+          "p75": 640.0,
+          "p90": 640.0,
+          "max": 640.0
+        },
+        "aspect_ratio_wh": {
+          "mean": 1.0,
+          "std": 0.0,
+          "min": 1.0,
+          "p10": 1.0,
+          "p25": 1.0,
+          "median": 1.0,
+          "p75": 1.0,
+          "p90": 1.0,
+          "max": 1.0
+        },
+        "megapixels": {
+          "mean": 0.4096,
+          "std": 0.0,
+          "min": 0.4096,
+          "p10": 0.4096,
+          "p25": 0.4096,
+          "median": 0.4096,
+          "p75": 0.4096,
+          "p90": 0.4096,
+          "max": 0.4096
+        }
+      },
+      "color_characteristics": {
+        "images_sampled_for_hsv": 856,
+        "mean_hsv_saturation": 21.88,
+        "pct_visually_bw_images": 49.42,
+        "pil_mode_counts": {
+          "RGB": 856
+        }
+      },
+      "bbox_normalized_area": {
+        "mean": 0.0401,
+        "std": 0.0311,
+        "min": 0.0,
+        "p10": 0.0128,
+        "p25": 0.02,
+        "median": 0.0313,
+        "p75": 0.0504,
+        "p90": 0.0799,
+        "max": 0.2969
+      },
+      "bbox_pixel_area": {
+        "mean": 16442.3677,
+        "std": 12749.9243,
+        "min": 2.9987,
+        "p10": 5222.6024,
+        "p25": 8185.2564,
+        "median": 12835.968,
+        "p75": 20659.8048,
+        "p90": 32730.1916,
+        "max": 121596.7434
+      },
+      "bbox_pixel_aspect_ratio_wh": {
+        "mean": 1.6953,
+        "std": 1.7805,
+        "min": 0.1836,
+        "p10": 0.7059,
+        "p25": 0.8624,
+        "median": 1.0848,
+        "p75": 1.9468,
+        "p90": 3.2517,
+        "max": 25.4286
+      },
+      "bbox_normalized_aspect_ratio_wh": {
+        "mean": 1.6953,
+        "std": 1.7805,
+        "min": 0.1836,
+        "p10": 0.7059,
+        "p25": 0.8624,
+        "median": 1.0848,
+        "p75": 1.9468,
+        "p90": 3.2517,
+        "max": 25.4286
+      },
+      "bbox_orientation_pct": {
+        "horizontal": 44.53,
+        "square": 31.9,
+        "vertical": 23.58
+      },
+      "bbox_coco_size_bucket_pct": {
+        "large (>=96^2 px)": 69.6,
+        "medium (32^2-96^2 px)": 30.37,
+        "small (<32^2 px)": 0.03
+      }
+    },
+    "test": {
+      "num_images": 344,
+      "image_share_pct": 1.42,
+      "num_boxes": 1454,
+      "box_share_pct": 1.44,
+      "boxes_per_image": {
+        "mean": 4.2267,
+        "std": 3.1753,
+        "min": 1.0,
+        "p10": 1.0,
+        "p25": 2.0,
+        "median": 3.0,
+        "p75": 6.0,
+        "p90": 9.0,
+        "max": 16.0
+      },
+      "image_resolution": {
+        "width_px": {
+          "mean": 640.0,
+          "std": 0.0,
+          "min": 640.0,
+          "p10": 640.0,
+          "p25": 640.0,
+          "median": 640.0,
+          "p75": 640.0,
+          "p90": 640.0,
+          "max": 640.0
+        },
+        "height_px": {
+          "mean": 640.0,
+          "std": 0.0,
+          "min": 640.0,
+          "p10": 640.0,
+          "p25": 640.0,
+          "median": 640.0,
+          "p75": 640.0,
+          "p90": 640.0,
+          "max": 640.0
+        },
+        "aspect_ratio_wh": {
+          "mean": 1.0,
+          "std": 0.0,
+          "min": 1.0,
+          "p10": 1.0,
+          "p25": 1.0,
+          "median": 1.0,
+          "p75": 1.0,
+          "p90": 1.0,
+          "max": 1.0
+        },
+        "megapixels": {
+          "mean": 0.4096,
+          "std": 0.0,
+          "min": 0.4096,
+          "p10": 0.4096,
+          "p25": 0.4096,
+          "median": 0.4096,
+          "p75": 0.4096,
+          "p90": 0.4096,
+          "max": 0.4096
+        }
+      },
+      "color_characteristics": {
+        "images_sampled_for_hsv": 344,
+        "mean_hsv_saturation": 19.54,
+        "pct_visually_bw_images": 55.23,
+        "pil_mode_counts": {
+          "RGB": 344
+        }
+      },
+      "bbox_normalized_area": {
+        "mean": 0.0399,
+        "std": 0.0319,
+        "min": 0.0021,
+        "p10": 0.0133,
+        "p25": 0.0203,
+        "median": 0.0314,
+        "p75": 0.048,
+        "p90": 0.0747,
+        "max": 0.4297
+      },
+      "bbox_pixel_area": {
+        "mean": 16358.6103,
+        "std": 13078.3917,
+        "min": 854.2594,
+        "p10": 5442.9934,
+        "p25": 8327.8445,
+        "median": 12862.0,
+        "p75": 19670.607,
+        "p90": 30587.9463,
+        "max": 176000.2048
+      },
+      "bbox_pixel_aspect_ratio_wh": {
+        "mean": 1.6667,
+        "std": 4.1891,
+        "min": 0.2553,
+        "p10": 0.6916,
+        "p25": 0.8626,
+        "median": 1.0526,
+        "p75": 1.5702,
+        "p90": 2.8935,
+        "max": 123.0132
+      },
+      "bbox_normalized_aspect_ratio_wh": {
+        "mean": 1.6667,
+        "std": 4.1891,
+        "min": 0.2553,
+        "p10": 0.6916,
+        "p25": 0.8626,
+        "median": 1.0526,
+        "p75": 1.5702,
+        "p90": 2.8935,
+        "max": 123.0132
+      },
+      "bbox_orientation_pct": {
+        "horizontal": 41.06,
+        "square": 35.35,
+        "vertical": 23.59
+      },
+      "bbox_coco_size_bucket_pct": {
+        "large (>=96^2 px)": 70.01,
+        "medium (32^2-96^2 px)": 29.85,
+        "small (<32^2 px)": 0.14
+      }
+    }
+  }
+}

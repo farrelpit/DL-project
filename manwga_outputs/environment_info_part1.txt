@@ -1,0 +1,60 @@
+==============================================================================
+ENVIRONMENT & REPRODUCIBILITY AUDIT — MANWGASPEECHBUBBLE PIPELINE
+==============================================================================
+Worker Name       : part1
+Dataset Tag       : manwga_v1
+Timestamp (UTC)   : 2026-12-12 14:26:54 UTC
+Timestamp (WIB)   : 2026-12-12 21:26:54 WIB
+Base Directory    : /content/drive/MyDrive/DL_Comic_Detector
+Local SSD Mode    : True (/content/dl_manwga_work)
+
+[Reproducibility Settings]
+Global Seed       : 42
+Deterministic     : True (cudnn.deterministic=True, cudnn.benchmark=False)
+PYTHONHASHSEED    : 42
+
+[System & Hardware]
+OS / Platform     : Linux-6.6.159+-x86_64-with-glibc2.39
+Processor         : x86_64
+CPU Cores         : 2
+System RAM        : 12.67 GB
+GPU Device        : Tesla T4 (14.56 GB VRAM)
+
+[Core Frameworks & Libraries]
+Python            : 3.13.18 (main, Oct 26 2026, 15:28:15) [GCC 13.3.0]
+PyTorch           : 2.14.1+cu130
+CUDA Available    : True
+CUDA Version      : 13.0
+cuDNN Version     : 92900
+Ultralytics       : 8.4.235
+Roboflow          : 1.7.5
+NumPy             : 2.4.6
+Pandas            : 2.2.3
+OpenCV            : 4.14.0
+Pillow            : 13.0.0
+Matplotlib        : 3.10.0
+Seaborn           : 0.13.2
+PyYAML            : 6.0.4
+
+[nvidia-smi Output]
+Sat Dec 12 14:26:54 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 580.82.07              Driver Version: 580.82.07      CUDA Version: 13.0     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  Tesla T4                       Off |   00000000:00:04.0 Off |                    0 |
+| N/A   36C    P8              9W /   70W |       3MiB /  15360MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+==============================================================================

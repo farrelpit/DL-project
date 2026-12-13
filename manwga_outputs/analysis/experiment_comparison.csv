@@ -1,0 +1,6 @@
+experiment,model,dataset,aug_profile,imgsz,epochs_completed,precision,recall,f1_score,map50,map50_95,training_time_min,parameters,model_size_mb,worker
+exp0_baseline,yolov8n.pt,manwga_clean,no_aug,640,33,0.97939,0.9608,0.97,0.97528,0.81219,139.0,3138003,6.205,part1
+exp1_augmentation,yolov8n.pt,manwga_clean,with_aug,640,50,0.97925,0.97376,0.9765,0.98653,0.84018,273.3,3138003,6.208,part2
+exp2_color_invariant,yolov8n.pt,manwga_color_aug,with_aug,640,50,0.9793,0.96768,0.97345,0.98553,0.83783,283.89,3138003,6.208,part2
+exp3_highres,yolov8n.pt,manwga_clean,with_aug,1024,50,0.97466,0.97873,0.97669,0.98389,0.83978,666.75,3138003,6.285,part1
+exp4_architecture,yolov8s.pt,manwga_clean,with_aug,640,50,0.98132,0.97799,0.97965,0.98731,0.84513,313.78,11135987,21.479,part2

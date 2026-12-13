@@ -1,0 +1,105 @@
+========================================================================================
+NON-BLACK-BOX MODEL ARCHITECTURE & LOSS FUNCTION DOCUMENTATION
+Project : Comic Speech Bubble Detection — ManwgaSpeechBubble (COMP6826001)
+Created : 2026-12-12 14:31:44 UTC
+========================================================================================
+
+[1. Arsitektur YOLOv8 (Anchor-Free One-Stage Detector)]
+  - Backbone : CSPDarknet53 + C2f + SPPF (Layers 0–9)
+  - Neck     : PAN-FPN multi-scale P3/8, P4/16, P5/32 (Layers 10–21)
+  - Head     : Anchor-Free Decoupled Head dengan nc=1 ('speech_bubble') (Layer 22)
+
+[2. Loss Function (v8DetectionLoss)]
+  Total Loss = 7.5 * L_box (CIoU) + 0.5 * L_cls (BCE) + 1.5 * L_dfl (DFL)
+  Label Assignment: Task-Aligned Assigner (TAL)
+
+[3. Strategi Training ManwgaSpeechBubble]
+  - Pretrained COCO -> Full end-to-end fine-tuning (epochs=50, patience=15, flipud=0.0 wajib)
+  - Alasan flipud=0.0: train set bawaan Roboflow sudah mengandung augmentasi vertical flip.
+
+----------------------------------------------------------------------------------------
+MODEL: yolov8n.pt (Target Fine-Tuning: nc=1 'speech_bubble')
+----------------------------------------------------------------------------------------
+Pretrained Checkpoint   : 6.25 MB (COCO 80-class: 3,157,200 params)
+Top-Level Graph Modules : 23 blok (total submodules: 225)
+Total Params (nc=1)     : 3,011,043 (3.011M)
+Trainable Params (nc=1) : 3,011,027 | Frozen (DFL bins): 16
+Computational Cost      : 8.19 GFLOPs @ imgsz=640x640
+Computational Cost      : 20.97 GFLOPs @ imgsz=1024x1024
+Detection Strides       : [8, 16, 32] (P3/8, P4/16, P5/32)
+DFL reg_max Bins        : 16
+
+[Parameter Breakdown by Architectural Component (nc=1)]
+  - Backbone (CSPDarknet + SPPF)            :  1,272,656 params ( 42.3%) | L0:Conv, L1:Conv, L2:C2f, L3:Conv, L4:C2f, L5:Conv, L6:C2f, L7:Conv, L8:C2f, L9:SPPF
+  - Neck (PAN-FPN Feature Pyramid)          :    986,880 params ( 32.8%) | L10:Upsample, L11:Concat, L12:C2f, L13:Upsample, L14:Concat, L15:C2f, L16:Conv, L17:Concat, L18:C2f, L19:Conv, L20:Concat, L21:C2f
+  - Detection Head (Anchor-Free Decoupled)  :    751,507 params ( 25.0%) | L22:Detect
+
+[Layer-by-Layer Graph Breakdown (nc=1)]
+  Id |       From |     Params | Module         | Component Stage
+  --------------------------------------------------------------------------------
+   0 |         -1 |        464 | Conv           | Backbone (CSPDarknet + SPPF)
+   1 |         -1 |      4,672 | Conv           | Backbone (CSPDarknet + SPPF)
+   2 |         -1 |      7,360 | C2f            | Backbone (CSPDarknet + SPPF)
+   3 |         -1 |     18,560 | Conv           | Backbone (CSPDarknet + SPPF)
+   4 |         -1 |     49,664 | C2f            | Backbone (CSPDarknet + SPPF)
+   5 |         -1 |     73,984 | Conv           | Backbone (CSPDarknet + SPPF)
+   6 |         -1 |    197,632 | C2f            | Backbone (CSPDarknet + SPPF)
+   7 |         -1 |    295,424 | Conv           | Backbone (CSPDarknet + SPPF)
+   8 |         -1 |    460,288 | C2f            | Backbone (CSPDarknet + SPPF)
+   9 |         -1 |    164,608 | SPPF           | Backbone (CSPDarknet + SPPF)
+  10 |         -1 |          0 | Upsample       | Neck (PAN-FPN Feature Pyramid)
+  11 |    [-1, 6] |          0 | Concat         | Neck (PAN-FPN Feature Pyramid)
+  12 |         -1 |    148,224 | C2f            | Neck (PAN-FPN Feature Pyramid)
+  13 |         -1 |          0 | Upsample       | Neck (PAN-FPN Feature Pyramid)
+  14 |    [-1, 4] |          0 | Concat         | Neck (PAN-FPN Feature Pyramid)
+  15 |         -1 |     37,248 | C2f            | Neck (PAN-FPN Feature Pyramid)
+  16 |         -1 |     36,992 | Conv           | Neck (PAN-FPN Feature Pyramid)
+  17 |   [-1, 12] |          0 | Concat         | Neck (PAN-FPN Feature Pyramid)
+  18 |         -1 |    123,648 | C2f            | Neck (PAN-FPN Feature Pyramid)
+  19 |         -1 |    147,712 | Conv           | Neck (PAN-FPN Feature Pyramid)
+  20 |    [-1, 9] |          0 | Concat         | Neck (PAN-FPN Feature Pyramid)
+  21 |         -1 |    493,056 | C2f            | Neck (PAN-FPN Feature Pyramid)
+  22 | [15, 18, 21] |    751,507 | Detect         | Detection Head (Anchor-Free Decoupled)
+
+----------------------------------------------------------------------------------------
+MODEL: yolov8s.pt (Target Fine-Tuning: nc=1 'speech_bubble')
+----------------------------------------------------------------------------------------
+Pretrained Checkpoint   : 21.54 MB (COCO 80-class: 11,166,560 params)
+Top-Level Graph Modules : 23 blok (total submodules: 225)
+Total Params (nc=1)     : 11,135,987 (11.136M)
+Trainable Params (nc=1) : 11,135,971 | Frozen (DFL bins): 16
+Computational Cost      : 28.64 GFLOPs @ imgsz=640x640
+Detection Strides       : [8, 16, 32] (P3/8, P4/16, P5/32)
+DFL reg_max Bins        : 16
+
+[Parameter Breakdown by Architectural Component (nc=1)]
+  - Backbone (CSPDarknet + SPPF)            :  5,079,712 params ( 45.6%) | L0:Conv, L1:Conv, L2:C2f, L3:Conv, L4:C2f, L5:Conv, L6:C2f, L7:Conv, L8:C2f, L9:SPPF
+  - Neck (PAN-FPN Feature Pyramid)          :  3,939,840 params ( 35.4%) | L10:Upsample, L11:Concat, L12:C2f, L13:Upsample, L14:Concat, L15:C2f, L16:Conv, L17:Concat, L18:C2f, L19:Conv, L20:Concat, L21:C2f
+  - Detection Head (Anchor-Free Decoupled)  :  2,116,435 params ( 19.0%) | L22:Detect
+
+[Layer-by-Layer Graph Breakdown (nc=1)]
+  Id |       From |     Params | Module         | Component Stage
+  --------------------------------------------------------------------------------
+   0 |         -1 |        928 | Conv           | Backbone (CSPDarknet + SPPF)
+   1 |         -1 |     18,560 | Conv           | Backbone (CSPDarknet + SPPF)
+   2 |         -1 |     29,056 | C2f            | Backbone (CSPDarknet + SPPF)
+   3 |         -1 |     73,984 | Conv           | Backbone (CSPDarknet + SPPF)
+   4 |         -1 |    197,632 | C2f            | Backbone (CSPDarknet + SPPF)
+   5 |         -1 |    295,424 | Conv           | Backbone (CSPDarknet + SPPF)
+   6 |         -1 |    788,480 | C2f            | Backbone (CSPDarknet + SPPF)
+   7 |         -1 |  1,180,672 | Conv           | Backbone (CSPDarknet + SPPF)
+   8 |         -1 |  1,838,080 | C2f            | Backbone (CSPDarknet + SPPF)
+   9 |         -1 |    656,896 | SPPF           | Backbone (CSPDarknet + SPPF)
+  10 |         -1 |          0 | Upsample       | Neck (PAN-FPN Feature Pyramid)
+  11 |    [-1, 6] |          0 | Concat         | Neck (PAN-FPN Feature Pyramid)
+  12 |         -1 |    591,360 | C2f            | Neck (PAN-FPN Feature Pyramid)
+  13 |         -1 |          0 | Upsample       | Neck (PAN-FPN Feature Pyramid)
+  14 |    [-1, 4] |          0 | Concat         | Neck (PAN-FPN Feature Pyramid)
+  15 |         -1 |    148,224 | C2f            | Neck (PAN-FPN Feature Pyramid)
+  16 |         -1 |    147,712 | Conv           | Neck (PAN-FPN Feature Pyramid)
+  17 |   [-1, 12] |          0 | Concat         | Neck (PAN-FPN Feature Pyramid)
+  18 |         -1 |    493,056 | C2f            | Neck (PAN-FPN Feature Pyramid)
+  19 |         -1 |    590,336 | Conv           | Neck (PAN-FPN Feature Pyramid)
+  20 |    [-1, 9] |          0 | Concat         | Neck (PAN-FPN Feature Pyramid)
+  21 |         -1 |  1,969,152 | C2f            | Neck (PAN-FPN Feature Pyramid)
+  22 | [15, 18, 21] |  2,116,435 | Detect         | Detection Head (Anchor-Free Decoupled)

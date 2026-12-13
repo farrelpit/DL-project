@@ -1,0 +1,17 @@
+{
+  "created_utc": "2026-12-10T06:58:22.700092+00:00",
+  "seed": 42,
+  "dataset_tag": "manwga_v1",
+  "scope": "train_only (val & test tetap mengarah ke manwga_clean murni)",
+  "total_train_images": 22972,
+  "num_inverted": 3446,
+  "pct_inverted": 15.0,
+  "num_tinted": 4594,
+  "pct_tinted": 20.0,
+  "num_original": 14932,
+  "pct_original": 65.0,
+  "tint_bgr_range": [
+    0.45,
+    1.0
+  ]
+}
