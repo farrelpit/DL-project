@@ -1,17 +1,19 @@
 # Multi-Domain Comic Bubble Translator Application (Phase 5 & 6)
 
-Aplikasi web *end-to-end* untuk Final Project **COMP6826001 — Deep Learning**. Memuat model detektor *speech bubble* YOLOv8 hasil training sendiri (**Third Run**), terintegrasi dengan Dual-Adapter OCR (`manga-ocr` + `EasyOCR`), Batch Machine Translation (`deep-translator` + opsional offline `MarianMT`), Background-Aware OpenCV Telea Inpainting, dan Smart Comic Text Renderer.
+Aplikasi web *end-to-end* untuk Final Project **COMP6826001 — Deep Learning**. Memuat model detektor *speech bubble* YOLOv8 hasil training sendiri (**`ManwgaSpeechBubble` — `MANWGA_RUN_FINDINGS.md`**), terintegrasi dengan Dual-Adapter OCR (`manga-ocr` + `EasyOCR`), Batch Machine Translation (`deep-translator` + opsional offline `MarianMT`), Background-Aware OpenCV Telea Inpainting, dan Smart Comic Text Renderer.
 
 ---
 
 ## 1. Penempatan Bobot Model Hasil Training (`app/models/`)
 
-Unduh bobot hasil eksperimen Third Run dari Google Drive (`/content/drive/MyDrive/DL_Comic_Detector/`):
+Unduh bobot hasil eksperimen **`ManwgaSpeechBubble`** dari Google Drive (`/content/drive/MyDrive/DL_Comic_Detector/`):
 
-1. **Wajib (Default — Accuracy / Multi-Domain Mode):**
-   `outputs/experiments/exp4_architecture/weights/best.pt` → simpan sebagai `app/models/exp4_yolov8s_best.pt`
-2. **Sangat Disarankan (Opsional — Fast CPU Mode, 2.9× lebih cepat):**
-   `outputs/experiments/exp2_domain_balance/weights/best.pt` → simpan sebagai `app/models/exp2_yolov8n_best.pt`
+1. **Wajib (Default — All-Domain + Dark Best / Exp5):**
+   `outputs/experiments/exp5_dark_multidomain_ft/weights/best.pt` → simpan sebagai `app/models/manwga_exp5_dark_yolov8s_best.pt`
+2. **Disarankan (Fast CPU Mode, 2.2× lebih cepat):**
+   `outputs/experiments/exp1_augmentation/weights/best.pt` → simpan sebagai `app/models/manwga_exp1_yolov8n_best.pt`
+3. **Opsional Pembanding Before/After (`exp4` & `exp2`):**
+   `app/models/manwga_exp4_yolov8s_best.pt` & `app/models/manwga_exp2_color_yolov8n_best.pt`
 
 ---
 
@@ -68,7 +70,7 @@ Buka di browser:
 ```
 Menghasilkan:
 - `app/scripts/outputs/phase6_e2e_benchmark.csv` (detail per gambar & per model)
-- `app/scripts/outputs/phase6_summary.csv` (ringkasan rata-rata `detect_ms`, `ocr_ms`, `translate_ms`, `inpaint_ms`, `render_ms`, `total_ms` untuk perbandingan `exp4` vs `exp2`)
+- `app/scripts/outputs/phase6_summary.csv` (ringkasan rata-rata `detect_ms`, `ocr_ms`, `translate_ms`, `inpaint_ms`, `render_ms`, `total_ms` untuk perbandingan `exp4` vs `exp1` vs `exp2`)
 
 ---
 
@@ -86,5 +88,5 @@ Menghasilkan:
    app_port: 7860
    ---
    ```
-3. Push isi folder `app/` beserta `models/exp4_yolov8s_best.pt` (dan opsional `models/exp2_yolov8n_best.pt` via Git LFS) ke repository HF Space.
+3. Push isi folder `app/` beserta bobot `models/manwga_*.pt` (via Git LFS) ke repository HF Space.
 4. Setelah build Docker selesai, bagikan tautan publik Space kepada 5–10 responden untuk User Testing Fase 6.

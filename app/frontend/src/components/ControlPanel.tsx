@@ -133,7 +133,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
 
         {/* Model Selector */}
         <div className="space-y-2">
-          <span className="text-xs text-slate-300">Core DL Detector (Third Run)</span>
+          <span className="text-xs text-slate-300">Core DL Detector (ManwgaSpeechBubble)</span>
           <div className="space-y-2">
             {models.length === 0 ? (
               <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-xs text-slate-400">
@@ -148,6 +148,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                     type="button"
                     disabled={!m.available || isBusy}
                     onClick={() => onConfigChange({ modelId: m.id })}
+                    title={m.description}
                     className={`w-full rounded-xl border p-2.5 text-left transition-all ${
                       selected
                         ? "border-indigo-500 bg-indigo-500/12 shadow-sm shadow-indigo-500/10"
@@ -170,11 +171,19 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                         {m.available ? (m.file_size_mb ? `${m.file_size_mb} MB` : "Siap") : "Belum ada"}
                       </span>
                     </div>
-                    {m.metrics?.macro_map50_95 !== undefined && (
-                      <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-slate-400">
-                        <span>Macro mAP: {m.metrics.macro_map50_95.toFixed(4)}</span>
-                        <span>Gap: {m.metrics.domain_gap?.toFixed(4)}</span>
-                        {m.metrics.cpu_ms_ref && <span>~{Math.round(m.metrics.cpu_ms_ref)}ms CPU</span>}
+                    {m.metrics?.map50 !== undefined && (
+                      <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-slate-400">
+                        <span>mAP@50: {m.metrics.map50.toFixed(4)}</span>
+                        {m.metrics.dark_stress_map50 !== undefined ? (
+                          <span>Dark: {m.metrics.dark_stress_map50.toFixed(4)}</span>
+                        ) : (
+                          m.metrics.map50_95 !== undefined && (
+                            <span>50-95: {m.metrics.map50_95.toFixed(4)}</span>
+                          )
+                        )}
+                        {m.metrics.cpu_ms_ref !== undefined && (
+                          <span>~{Math.round(m.metrics.cpu_ms_ref)}ms</span>
+                        )}
                       </div>
                     )}
                   </button>

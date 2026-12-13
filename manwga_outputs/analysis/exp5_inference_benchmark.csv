@@ -1,0 +1,3 @@
+experiment,device,num_images,imgsz,preprocess_ms,inference_ms,postprocess_ms,total_ms,total_std_ms,wall_total_ms,fps,peak_vram_mb,model_size_mb
+exp5_dark_multidomain_ft,GPU (Tesla T4),50,640,0.584,8.919,1.245,10.748,0.39,14.201,93.04,110.5,21.456
+exp5_dark_multidomain_ft,CPU,50,640,2.654,339.425,0.826,342.906,56.601,346.048,2.92,0.0,21.456

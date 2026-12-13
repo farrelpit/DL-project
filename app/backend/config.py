@@ -27,56 +27,107 @@ class ModelSpec:
     metrics: Dict[str, float]
 
 
-# Evidence-backed model registry directly from THIRD_RUN_FINDINGS.md
+# Evidence-backed model registry directly from MANWGA_RUN_FINDINGS.md (incl. Exp5 Remediation)
 KNOWN_MODEL_SPECS: List[ModelSpec] = [
     ModelSpec(
-        id="exp4_yolov8s",
-        name="YOLOv8s — Multi-Domain Best (exp4)",
-        short_name="YOLOv8s exp4",
-        filename="exp4_yolov8s_best.pt",
-        mode_label="Accuracy / Multi-Domain",
+        id="manwga_exp5_dark_yolov8s",
+        name="YOLOv8s — All-Domain + Dark Best (exp5)",
+        short_name="YOLOv8s exp5",
+        filename="manwga_exp5_dark_yolov8s_best.pt",
+        mode_label="Default / All-Domain + Dark",
         imgsz=640,
         description=(
-            "Default model: Macro-Domain Test mAP@50-95 tertinggi (0.8432), "
-            "Domain Gap terkecil (0.1055), dan performa Manhwa terbaik (0.7866)."
+            "Default final model (Exp5 fine-tuned): Manwga mAP@50 0.9862, Multi-Domain Macro "
+            "mAP@50-95 0.8443 (Manhwa 0.8071, Gap 0.0927), & Dark/Smoky Stress mAP@50 0.9839."
         ),
         metrics={
-            "macro_map50_95": 0.8432,
-            "global_map50_95": 0.8871,
-            "domain_gap": 0.1055,
-            "manga_map50_95": 0.8921,
-            "manhwa_map50_95": 0.7866,
-            "comic_map50_95": 0.8508,
-            "cpu_ms_ref": 291.7,
+            "map50_95": 0.8645,
+            "map50": 0.9862,
+            "manwga_map50_95": 0.8258,
+            "macro_map50_95": 0.8443,
+            "domain_gap": 0.0927,
+            "dark_stress_map50": 0.9839,
+            "dark_stress_map50_95": 0.8645,
+            "dark_stress_recall": 0.9626,
+            "gpu_ms_ref": 10.7,
+            "cpu_ms_ref": 342.9,
             "size_mb": 21.46,
         },
     ),
     ModelSpec(
-        id="exp2_yolov8n",
-        name="YOLOv8n — Fast CPU (exp2)",
-        short_name="YOLOv8n exp2",
-        filename="exp2_yolov8n_best.pt",
+        id="manwga_exp1_yolov8n",
+        name="YOLOv8n — Fast CPU (exp1)",
+        short_name="YOLOv8n exp1",
+        filename="manwga_exp1_yolov8n_best.pt",
         mode_label="Fast CPU",
         imgsz=640,
         description=(
-            "2.9x lebih cepat di CPU (~100 ms vs ~292 ms), ukuran 3.5x lebih kecil, "
-            "tetap meraih Macro-Domain mAP@50-95 0.8257 & Domain Gap 0.1124."
+            "2.2x lebih cepat di CPU (~159 ms Colab / ~99 ms lokal) & 3.5x lebih kecil (6.21 MB), "
+            "meraih Manwga Test mAP@50-95 0.8402 & mAP@50 0.9865."
         ),
         metrics={
-            "macro_map50_95": 0.8257,
-            "global_map50_95": 0.8733,
-            "domain_gap": 0.1124,
-            "manga_map50_95": 0.8785,
-            "manhwa_map50_95": 0.7661,
-            "comic_map50_95": 0.8325,
-            "cpu_ms_ref": 100.0,
-            "size_mb": 6.19,
+            "map50_95": 0.8402,
+            "map50": 0.9865,
+            "precision": 0.9793,
+            "recall": 0.9738,
+            "f1_score": 0.9765,
+            "gpu_ms_ref": 9.0,
+            "cpu_ms_ref": 158.8,
+            "size_mb": 6.21,
+        },
+    ),
+    ModelSpec(
+        id="manwga_exp4_yolov8s",
+        name="YOLOv8s — Manwga Baseline (exp4)",
+        short_name="YOLOv8s exp4",
+        filename="manwga_exp4_yolov8s_best.pt",
+        mode_label="Manwga Baseline",
+        imgsz=640,
+        description=(
+            "Model sebelum Exp5 fine-tuning: Manwga Test mAP@50-95 tertinggi (0.8451, mAP@50 0.9873), "
+            "berguna untuk perbandingan Before/After dark bubble vs exp5."
+        ),
+        metrics={
+            "map50_95": 0.8451,
+            "map50": 0.9873,
+            "dark_stress_map50": 0.7210,
+            "dark_stress_map50_95": 0.3535,
+            "precision": 0.9813,
+            "recall": 0.9780,
+            "f1_score": 0.9797,
+            "gpu_ms_ref": 11.2,
+            "cpu_ms_ref": 363.7,
+            "size_mb": 21.48,
+        },
+    ),
+    ModelSpec(
+        id="manwga_exp2_color_yolov8n",
+        name="YOLOv8n — Global Color-Aug (exp2)",
+        short_name="YOLOv8n exp2",
+        filename="manwga_exp2_color_yolov8n_best.pt",
+        mode_label="Global Color-Aug",
+        imgsz=640,
+        description=(
+            "Baseline augmentasi warna global (15% invert + 20% BGR tint): Manwga mAP@50-95 0.8378, "
+            "Dark Stress mAP@50 0.8280, CPU tercepat (~124 ms Colab)."
+        ),
+        metrics={
+            "map50_95": 0.8378,
+            "map50": 0.9855,
+            "dark_stress_map50": 0.8280,
+            "dark_stress_map50_95": 0.4094,
+            "precision": 0.9793,
+            "recall": 0.9677,
+            "f1_score": 0.9735,
+            "gpu_ms_ref": 8.4,
+            "cpu_ms_ref": 124.2,
+            "size_mb": 6.21,
         },
     ),
 ]
 
 
-# Detection & post-processing hyperparameters (based on 3rd Run visual error analysis)
+# Detection & post-processing hyperparameters (validated by ManwgaSpeechBubble visual error analysis)
 DEFAULT_CONF_THRESHOLD: float = 0.30
 MIN_CONF_THRESHOLD: float = 0.15
 MAX_CONF_THRESHOLD: float = 0.85

@@ -378,8 +378,8 @@ export default function App() {
                 </p>
                 <p className="text-amber-100/85">
                   Unduh <code>outputs/experiments/exp4_architecture/weights/best.pt</code> dari Google
-                  Drive dan simpan sebagai <code>app/models/exp4_yolov8s_best.pt</code> (opsional:{" "}
-                  <code>exp2_yolov8n_best.pt</code> untuk Fast CPU Mode), lalu klik tombol Rescan.
+                  Drive dan simpan sebagai <code>app/models/manwga_exp4_yolov8s_best.pt</code> (opsional:{" "}
+                  <code>manwga_exp1_yolov8n_best.pt</code> &amp; <code>manwga_exp2_color_yolov8n_best.pt</code>), lalu klik tombol Rescan.
                 </p>
               </div>
             </div>

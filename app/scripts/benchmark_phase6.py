@@ -1,7 +1,7 @@
 """Phase 6 Automated End-to-End OOD Benchmark Script.
 
 Runs the real Comic Bubble Translator pipeline across a folder of Out-of-Distribution (OOD)
-comic pages, comparing available trained models (e.g., exp4_yolov8s vs exp2_yolov8n) and
+comic pages, comparing available trained models (e.g., manwga_exp4_yolov8s vs manwga_exp1_yolov8n vs manwga_exp2_color_yolov8n) and
 exporting per-image & aggregated latency/memory CSV reports for Technical Report Chapter 8.
 
 Example usage:
@@ -85,7 +85,7 @@ def main() -> None:
     if not available:
         print(
             "[ERROR] Tidak ada file .pt ditemukan di app/models/. "
-            "Unduh exp4_yolov8s_best.pt (dan exp2_yolov8n_best.pt) terlebih dahulu."
+            "Unduh manwga_exp4_yolov8s_best.pt (serta manwga_exp1_yolov8n_best.pt / manwga_exp2_color_yolov8n_best.pt) terlebih dahulu."
         )
         sys.exit(1)
 

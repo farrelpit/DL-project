@@ -132,3 +132,31 @@ Berdasarkan bukti empiris akurasi vs *latency* di atas:
 | **1. Default — Accuracy Mode** | `exp4_architecture/weights/best.pt` (`YOLOv8s @ 640px`, `21.48 MB`) | `manwga_exp4_yolov8s_best.pt` *(atau `exp4_yolov8s_best.pt`)* | Pemenang mutlak Test Set (**mAP@50-95 `0.8451`**, **mAP@50 `0.9873`**, **F1 `0.9797`**), Recall `98,76%` @ `conf=0.25`. |
 | **2. Fast CPU Mode** | `exp1_augmentation/weights/best.pt` (`YOLOv8n @ 640px`, `6.21 MB`) | `manwga_exp1_yolov8n_best.pt` *(atau `exp1_yolov8n_best.pt`)* | Akurasi terbaik ke-2 (**mAP@50-95 `0.8402`**, selisih hanya `-0,0049` dari `exp4`), **3,5× lebih kecil** & **~2,3× lebih cepat di CPU**. |
 | **3. Opsional — Color-Invariant OOD Mode** | `exp2_color_invariant/weights/best.pt` (`YOLOv8n @ 640px`, `6.21 MB`) | `manwga_exp2_color_yolov8n_best.pt` | Sangat cepat di CPU (`124 ms` Colab) & dilatih dengan 15% inversi + 20% tint warna — ideal untuk perbandingan uji ketahanan *dark/colored webtoon* di **Fase 6 OOD Evaluation**. |
+
+---
+
+## 6. Eksperimen Lanjutan `exp5_dark_multidomain_ft` — Remediasi Terarah Bubble Hitam & Multi-Domain
+
+### A. Latar Belakang Diagnosis OOD
+Pada pengujian langsung aplikasi Fase 5 terhadap halaman webtoon/komik dunia nyata (termasuk `debug/debug_overlay.png`), ditemukan *failure mode* kritis pada model `ManwgaSpeechBubble` murni (`exp4_architecture` maupun `exp2_color_invariant`):
+- `exp4` (`manwga_clean`) gagal mendeteksi bubble hitam **tanpa border (*borderless*)** dan ***smoky/kabut*** (skor Naver smoky dark `0.00` & `0.16`) serta anjlok pada halaman komik Barat ber-*aspect ratio* asli (`Comic mAP@50-95 = 0.2074`).
+- `exp2` (`manwga_color_aug`) yang memakai inversi global `255 - img` masih lemah pada bubble hitam *borderless* di latar gelap karena inversi global selalu menciptakan cincin border putih artifisial.
+
+### B. Desain Remediasi (`exp5_dark_bubble_finetune.ipynb`)
+- **Warm-Start Fine-Tuning:** Dimulai dari `exp4_architecture/weights/best.pt` (`YOLOv8s`), **`optimizer='AdamW'` eksplisit**, `lr0=0.001`, `lrf=0.05`, `cos_lr=True`, `epochs=25`, `flipud=0.0`, `SEED=42` (`54,82 menit` di Tesla T4, `best @ epoch 25`, Combined Val `mAP@50-95 = 0.8548`).
+- **Hybrid Train Set (`6.951` entri, `0` MD5 leakage terhadap `1.894` hash unik seluruh Val/Test kedua benchmark):**
+  - `2.400` replay asli `manwga_clean/train` (*anti-forgetting*)
+  - `1.386` `PSImera Manga` (1×) + `1.026` `Manhwa-Bubbles` (6×) + `360` `ComicBubbles` (6×) dari `archive_legacy_multidomain/train`
+  - `1.779` sampel **Local Bubble-Only Dark/Smoky/Colored Synthesis** (*connected-component interior masking* — hanya menggelapkan isi bubble tanpa border putih artifisial & tanpa mengubah latar panel).
+
+### C. Hasil Evaluasi Head-to-Head 3-Benchmark (`outputs/analysis/exp5_comparison.csv`)
+
+| Model | Manwga Test `mAP@50` | Manwga Test `mAP@50-95` | Legacy Global `50-95` | Legacy Manga | Legacy Manhwa | Legacy Comic | Legacy **Macro-Domain** | **Domain Gap** ↓ | **Dark Stress Recall** | **Dark Stress `mAP@50`** | **Dark Stress `mAP@50-95`** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `manwga_exp4_v8s` *(Before)* | **0.9873** | **0.8451** | 0.6115 | 0.6234 | 0.7455 | 0.2074 | 0.5254 | 0.5381 | 0.6625 | 0.7210 | 0.3535 |
+| `manwga_exp2_color_v8n` | 0.9855 | 0.8378 | 0.5953 | 0.6038 | 0.7335 | 0.2168 | 0.5180 | 0.5168 | 0.7895 | 0.8280 | 0.4094 |
+| `legacy_3rd_exp4_v8s` *(Old 2.3k)* | 0.8057 | 0.5059 | 0.8871 | 0.8921 | 0.7866 | **0.8508** | 0.8432 | 0.1055 | 0.6928 | 0.7630 | 0.5465 |
+| **`exp5_dark_multidomain_v8s`** | **0.9862** | 0.8258 | **0.8942** | **0.8998** | **0.8071** | 0.8259 | **0.8443** | **0.0927** | **0.9626** | **0.9839** | **0.8645** |
+
+- **Benchmark Inferensi (`exp5_inference_benchmark.csv`, `21.46 MB`):** GPU T4 **`10.75 ms`** (`93.04 FPS`, VRAM `110.5 MB`) | CPU 2-Core **`342.91 ms`** (`2.92 FPS`).
+- **Kesimpulan Final Model Produksi:** **`exp5_dark_multidomain_ft` (`manwga_exp5_dark_yolov8s_best.pt`)** ditetapkan sebagai **Model Default Utama Aplikasi Fase 5** karena mempertahankan `Manwga mAP@50 = 0.9862` (`-0.0011` saja), melampaui Third Run pada benchmark multi-domain aslinya (**Macro `0.8443`**, **Manhwa `0.8071`**, **Domain Gap terendah `0.0927`**), sekaligus melonjakkan **Dark/Smoky Stress Test `mAP@50-95` dari `0.3535 → 0.8645` (`+0.5110` / 2,45× lipat)** dan **Recall dari `66,25% → 96,26%` (`+30,01%`)**.

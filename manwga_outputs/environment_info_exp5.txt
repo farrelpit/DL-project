@@ -1,0 +1,15 @@
+==============================================================================
+ENVIRONMENT & REPRODUCIBILITY AUDIT — EXP 5 DARK-BUBBLE & MULTI-DOMAIN FT
+==============================================================================
+Timestamp (UTC) : 2026-12-13 10:32:37 UTC
+Timestamp (WIB) : 2026-12-13 17:32:37 WIB
+Dataset Tag     : exp5_dark_multidomain_v1
+Global Seed     : 42 (deterministic=True)
+Platform        : Linux-6.6.159+-x86_64-with-glibc2.39
+GPU Device      : Tesla T4 (14.56 GB VRAM)
+Python          : 3.13.18 (main, Oct 26 2026, 15:28:15) [GCC 13.3.0]
+PyTorch / CUDA  : 2.14.1+cu130 / 13.0
+Ultralytics     : 8.4.236
+OpenCV / Pillow : 4.14.0 / 13.0.0
+Pandas / NumPy  : 2.2.3 / 2.4.6
+==============================================================================

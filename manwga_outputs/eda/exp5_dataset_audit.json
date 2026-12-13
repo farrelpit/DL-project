@@ -1,0 +1,24 @@
+{
+  "created_utc": "2026-12-13T10:34:35.819169+00:00",
+  "dataset_tag": "exp5_dark_multidomain_v1",
+  "seed": 42,
+  "anti_leakage_md5_guard": {
+    "eval_unique_hashes": 1894,
+    "dropped_from_manwga_train": 0,
+    "dropped_from_legacy_train": 0
+  },
+  "train_composition": {
+    "manwga_orig_replay": 2400,
+    "legacy_manga_orig": 1386,
+    "legacy_manhwa_oversampled": 1026,
+    "legacy_comic_oversampled": 360,
+    "local_dark_smoky_augmented": 1779,
+    "total_train_entries": 6951
+  },
+  "val_combined": {
+    "manwga_valid": 856,
+    "legacy_val": 347,
+    "total_val": 1203
+  },
+  "dark_stress_test_images": 497
+}

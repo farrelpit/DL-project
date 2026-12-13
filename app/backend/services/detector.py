@@ -335,8 +335,8 @@ class DetectorService:
         if not available:
             raise ModelNotFoundError(
                 "Belum ada file bobot model (.pt) di folder 'app/models/'. "
-                "Unduh 'exp4_architecture/weights/best.pt' dari Google Drive dan simpan sebagai "
-                "'app/models/exp4_yolov8s_best.pt' (opsional: 'app/models/exp2_yolov8n_best.pt')."
+                "Unduh 'exp5_dark_multidomain_ft/weights/best.pt' dari Google Drive dan simpan sebagai "
+                "'app/models/manwga_exp5_dark_yolov8s_best.pt' (opsional: 'manwga_exp1_yolov8n_best.pt')."
             )
 
         target_id = active_default if (not model_id or model_id == "auto") else model_id
