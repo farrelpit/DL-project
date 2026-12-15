@@ -121,6 +121,11 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({ telemetry, detectOnl
               FP filtered: {t.bubbles_filtered_nested} nested, {t.bubbles_filtered_edge} edge
             </span>
           )}
+          {t.detected_source_lang && (
+            <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-indigo-300">
+              Lang: {t.detected_source_lang}
+            </span>
+          )}
           {t.cache_hits > 0 && (
             <span className="font-mono text-violet-300">Cache hits: {t.cache_hits}</span>
           )}

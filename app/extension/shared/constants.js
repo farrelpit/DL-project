@@ -5,15 +5,17 @@
   const STORAGE_KEY_SETTINGS = "cbt_settings";
   const STORAGE_KEY_HISTORY = "cbt_history";
   const MAX_HISTORY_ITEMS = 20;
+  const SETTINGS_VERSION = 2;
 
   const DEFAULT_SETTINGS = {
+    settingsVersion: SETTINGS_VERSION,
     enabled: true,
     disabledHosts: [],
     autoTranslate: false,
     apiBaseUrl: "http://127.0.0.1:8000",
     modelId: "manwga_exp5_dark_yolov8s",
     translatorEngine: "google",
-    sourceLang: "ja",
+    sourceLang: "auto",
     targetLang: "id",
     confThreshold: 0.30,
     filterEdgeBanners: true,
@@ -59,10 +61,11 @@
   ];
 
   const SOURCE_LANGS = [
+    { value: "auto", label: "Auto Detect" },
     { value: "ja", label: "Japanese (RTL)" },
     { value: "ko", label: "Korean (LTR)" },
-    { value: "en", label: "English (LTR)" },
     { value: "zh", label: "Chinese (LTR)" },
+    { value: "en", label: "English (LTR)" },
   ];
 
   const TARGET_LANGS = [
@@ -84,7 +87,7 @@
   const OPTION_TOOLTIPS = {
     model: "Trained YOLOv8 detector weights: exp5 (best accuracy & dark bubbles) or exp1 (2.2x faster CPU).",
     engine: "Online Batch uses fast Google/MyMemory MT; Local MarianMT runs offline seq2seq.",
-    source: "Comic source language & reading order (RTL for Manga, LTR for Manhwa/Comics).",
+    source: "Auto Detect chooses between Korean, Japanese, Chinese, or English automatically, or pick one manually.",
     target: "Target output language rendered inside speech bubbles.",
     auto: "Automatically translate visible and newly scrolled panels.",
     edge: "Filter flat scanlator watermarks in top/bottom 4% edges.",
@@ -95,8 +98,19 @@
     minsize: "Minimum width & height (px) for an image to be treated as a comic panel.",
   };
 
+  const VALID_SOURCE_LANGS = new Set(SOURCE_LANGS.map((l) => l.value));
+
   function mergeSettings(raw) {
     const merged = Object.assign({}, DEFAULT_SETTINGS, raw || {});
+    const prevVersion = raw ? Number(raw.settingsVersion || 1) : SETTINGS_VERSION;
+    if (prevVersion < SETTINGS_VERSION) {
+      // One-time migration from v1 default ('ja') to v2 default ('auto')
+      merged.sourceLang = "auto";
+    }
+    merged.settingsVersion = SETTINGS_VERSION;
+    if (!VALID_SOURCE_LANGS.has(merged.sourceLang)) {
+      merged.sourceLang = DEFAULT_SETTINGS.sourceLang;
+    }
     if (!Array.isArray(merged.disabledHosts)) {
       merged.disabledHosts = [];
     }
@@ -116,6 +130,7 @@
     STORAGE_KEY_SETTINGS,
     STORAGE_KEY_HISTORY,
     MAX_HISTORY_ITEMS,
+    SETTINGS_VERSION,
     DEFAULT_SETTINGS,
     FALLBACK_MODELS,
     SOURCE_LANGS,

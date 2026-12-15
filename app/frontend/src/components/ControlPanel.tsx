@@ -34,10 +34,11 @@ interface ControlPanelProps {
 }
 
 const SOURCE_OPTIONS: { value: SourceLang; label: string; orderHint: string }[] = [
+  { value: "auto", label: "Auto Detect (JP / KR / ZH / EN)", orderHint: "Otomatis (RTL/LTR)" },
   { value: "ja", label: "Jepang — Manga", orderHint: "RTL (kanan → kiri)" },
   { value: "ko", label: "Korea — Manhwa", orderHint: "LTR (atas → bawah)" },
-  { value: "en", label: "Inggris — Comic", orderHint: "LTR (kiri → kanan)" },
   { value: "zh", label: "Mandarin — Manhua", orderHint: "LTR (kiri → kanan)" },
+  { value: "en", label: "Inggris — Comic", orderHint: "LTR (kiri → kanan)" },
 ];
 
 const TARGET_OPTIONS: { value: TargetLang; label: string }[] = [

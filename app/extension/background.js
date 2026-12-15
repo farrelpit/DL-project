@@ -4,20 +4,27 @@ const {
   STORAGE_KEY_SETTINGS,
   STORAGE_KEY_HISTORY,
   MAX_HISTORY_ITEMS,
+  SETTINGS_VERSION,
   DEFAULT_SETTINGS,
   mergeSettings,
 } = self.CBT_SHARED;
 
 chrome.runtime.onInstalled.addListener(async () => {
   const existing = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
-  if (!existing[STORAGE_KEY_SETTINGS]) {
-    await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: DEFAULT_SETTINGS });
+  const raw = existing[STORAGE_KEY_SETTINGS];
+  if (!raw || Number(raw.settingsVersion || 1) < SETTINGS_VERSION) {
+    await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: mergeSettings(raw) });
   }
 });
 
 async function getSettings() {
   const res = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
-  return mergeSettings(res[STORAGE_KEY_SETTINGS]);
+  const raw = res[STORAGE_KEY_SETTINGS];
+  const merged = mergeSettings(raw);
+  if (!raw || Number(raw.settingsVersion || 1) < SETTINGS_VERSION) {
+    await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: merged });
+  }
+  return merged;
 }
 
 async function appendHistory(entry) {
@@ -125,6 +132,7 @@ async function handleApiTranslate(payload) {
       pageUrl: payload.pageUrl || "",
       imageUrl: payload.imageUrl || "",
       sourceLang: settings.sourceLang,
+      detectedSourceLang: data.telemetry.detected_source_lang || null,
       targetLang: settings.targetLang,
       modelUsed: data.telemetry.model_used || settings.modelId,
       translatorEngine: data.telemetry.translator_engine || settings.translatorEngine,

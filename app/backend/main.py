@@ -15,6 +15,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from backend.config import (
     DEFAULT_CONF_THRESHOLD,
+    DEFAULT_SOURCE_LANG,
+    DEFAULT_TARGET_LANG,
     FRONTEND_DIST_DIR,
     MAX_CONF_THRESHOLD,
     MAX_IMAGE_BYTES,
@@ -184,7 +186,7 @@ async def detect_only(
     model_id: Optional[str] = Form(default=None),
     conf_threshold: float = Form(default=DEFAULT_CONF_THRESHOLD),
     filter_edge_banners: bool = Form(default=True),
-    source_lang: str = Form(default="ja"),
+    source_lang: str = Form(default=DEFAULT_SOURCE_LANG),
 ) -> DetectOnlyResponse:
     if source_lang not in SUPPORTED_SOURCE_LANGS:
         raise HTTPException(status_code=400, detail=f"Bahasa sumber tidak didukung: {source_lang}")
@@ -205,8 +207,8 @@ async def detect_only(
 @app.post("/api/translate", response_model=TranslateResponse, tags=["Inference"])
 async def translate_page(
     file: UploadFile = File(...),
-    source_lang: str = Form(default="ja"),
-    target_lang: str = Form(default="id"),
+    source_lang: str = Form(default=DEFAULT_SOURCE_LANG),
+    target_lang: str = Form(default=DEFAULT_TARGET_LANG),
     model_id: Optional[str] = Form(default=None),
     conf_threshold: float = Form(default=DEFAULT_CONF_THRESHOLD),
     filter_edge_banners: bool = Form(default=True),

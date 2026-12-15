@@ -1,10 +1,10 @@
-"""Batch Machine Translation Service with In-Memory Cache & Optional Offline MarianMT."""
+"""Batch Machine Translation Service (KO / JA / ZH / EN -> ID / EN) with Cache & Optional Offline MarianMT."""
 
 from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.schemas import BubbleResult
 
@@ -61,7 +61,7 @@ class TranslationError(RuntimeError):
 
 
 class TranslatorService:
-    """Translates comic bubble text via fast batched Google Translator or offline MarianMT."""
+    """Translates comic bubble text (ko/ja/zh/en -> id/en) via batched Google Translator or offline MarianMT."""
 
     def __init__(self) -> None:
         self._cache: Dict[Tuple[str, str, str, str], str] = {}
@@ -87,7 +87,7 @@ class TranslatorService:
         """Fallback to MyMemoryTranslator (via deep-translator) when Google endpoints return HTTP 429."""
         from deep_translator import MyMemoryTranslator
 
-        m_src = _MYMEMORY_LANG_MAP.get(src, src)
+        m_src = _MYMEMORY_LANG_MAP.get(src, "en-GB")
         m_tgt = _MYMEMORY_LANG_MAP.get(tgt, tgt)
         translator = MyMemoryTranslator(source=m_src, target=m_tgt)
 
@@ -112,7 +112,7 @@ class TranslatorService:
     def _translate_google_batch(self, texts: List[str], src: str, tgt: str) -> List[str]:
         from deep_translator import GoogleTranslator
 
-        g_src = _GOOGLE_LANG_MAP.get(src, src)
+        g_src = _GOOGLE_LANG_MAP.get(src, "auto")
         g_tgt = _GOOGLE_LANG_MAP.get(tgt, tgt)
         translator = GoogleTranslator(source=g_src, target=g_tgt)
 
@@ -146,10 +146,9 @@ class TranslatorService:
                         if len(parts) == len(texts) and all(parts):
                             return parts
                 except Exception:
-                    # Back off from rate-limited Google endpoints for 5 minutes
                     self._google_cooldown_until = time.monotonic() + 300.0
 
-        # 3. Seamless fallback to MyMemoryTranslator (resilient on shared/HF Spaces IPs when Google 429s)
+        # 3. Seamless fallback to MyMemoryTranslator
         last_exc: Exception | None = None
         try:
             return self._translate_mymemory_batch(texts, src, tgt)
@@ -197,6 +196,8 @@ class TranslatorService:
 
     def _translate_marian_batch(self, texts: List[str], src: str, tgt: str) -> List[str]:
         try:
+            if src == tgt:
+                return list(texts)
             if (src, tgt) in _MARIAN_MODELS:
                 return self._run_marian_single_hop(texts, src, tgt)
             # 2-hop pivot via English for ja/ko/zh -> id
@@ -215,25 +216,30 @@ class TranslatorService:
         source_lang: str,
         target_lang: str,
         engine: str = "google",
-    ) -> Tuple[float, int]:
-        """Translate all non-skipped bubbles in-place; returns (translate_ms, cache_hits)."""
+        detected_source_lang: Optional[str] = None,
+    ) -> Tuple[float, int, Optional[str]]:
+        """Translate all non-skipped bubbles in-place; returns (translate_ms, cache_hits, effective_src)."""
         t0 = time.perf_counter()
+        effective_src = detected_source_lang if source_lang == "auto" else source_lang
+        if effective_src not in {"ko", "ja", "zh", "en"}:
+            effective_src = "en"
+
         active_bubbles = [b for b in bubbles if not b.skipped and b.normalized_text.strip()]
         if not active_bubbles:
-            return round((time.perf_counter() - t0) * 1000.0, 2), 0
+            return round((time.perf_counter() - t0) * 1000.0, 2), 0, (detected_source_lang if source_lang == "auto" else source_lang)
 
-        # Same source and target language: pass-through normalized text cleanly
-        if source_lang == target_lang:
+        # Same source and target language (e.g., detected 'en' -> target 'en'): pass-through cleanly
+        if effective_src == target_lang:
             for b in active_bubbles:
                 b.translated_text = b.normalized_text
-            return round((time.perf_counter() - t0) * 1000.0, 2), len(active_bubbles)
+            return round((time.perf_counter() - t0) * 1000.0, 2), len(active_bubbles), effective_src
 
         cache_hits = 0
         uncached_bubbles: List[BubbleResult] = []
         uncached_texts: List[str] = []
 
         for b in active_bubbles:
-            key = (engine, source_lang, target_lang, b.normalized_text)
+            key = (engine, effective_src, target_lang, b.normalized_text)
             if key in self._cache:
                 b.translated_text = self._cache[key]
                 cache_hits += 1
@@ -243,17 +249,17 @@ class TranslatorService:
 
         if uncached_texts:
             if engine == "marian_local":
-                translated_list = self._translate_marian_batch(uncached_texts, source_lang, target_lang)
+                translated_list = self._translate_marian_batch(uncached_texts, effective_src, target_lang)
             else:
-                translated_list = self._translate_google_batch(uncached_texts, source_lang, target_lang)
+                translated_list = self._translate_google_batch(uncached_texts, effective_src, target_lang)
 
             for b, src_txt, tgt_txt in zip(uncached_bubbles, uncached_texts, translated_list):
                 cleaned_tgt = _clean_spurious_quotes(src_txt, tgt_txt)
                 b.translated_text = cleaned_tgt
-                self._cache[(engine, source_lang, target_lang, src_txt)] = cleaned_tgt
+                self._cache[(engine, effective_src, target_lang, src_txt)] = cleaned_tgt
 
         translate_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return translate_ms, cache_hits
+        return translate_ms, cache_hits, effective_src
 
 
 translator_service = TranslatorService()

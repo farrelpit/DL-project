@@ -141,12 +141,16 @@ EDGE_BANNER_MARGIN_RATIO: float = 0.04
 EDGE_BANNER_MAX_ASPECT_RATIO: float = 5.0
 EDGE_BANNER_MIN_HEIGHT_RATIO: float = 0.04
 
-# Language & engine options
+# Language & engine options (strictly Korean, Japanese, Chinese, English -> Indonesian/English)
+DEFAULT_SOURCE_LANG: str = "auto"
+DEFAULT_TARGET_LANG: str = "id"
+
 SUPPORTED_SOURCE_LANGS: Dict[str, str] = {
+    "auto": "Auto Detect (JP / KR / ZH / EN)",
     "ja": "Jepang — Manga",
     "ko": "Korea — Manhwa",
-    "en": "Inggris — Comic",
     "zh": "Mandarin — Manhua",
+    "en": "Inggris — Comic",
 }
 
 SUPPORTED_TARGET_LANGS: Dict[str, str] = {

@@ -11,7 +11,7 @@ from typing import List, Optional
 import psutil
 from PIL import Image
 
-from backend.config import DEFAULT_CONF_THRESHOLD
+from backend.config import DEFAULT_CONF_THRESHOLD, DEFAULT_SOURCE_LANG
 from backend.schemas import (
     DetectOnlyResponse,
     RerenderBubbleInput,
@@ -19,7 +19,7 @@ from backend.schemas import (
     TelemetryData,
     TranslateResponse,
 )
-from backend.services.detector import detector_service, draw_debug_overlay
+from backend.services.detector import detector_service, draw_debug_overlay, reorder_bubbles_reading_order
 from backend.services.inpainting import inpainting_service
 from backend.services.ocr import ocr_service
 from backend.services.renderer import renderer_service
@@ -55,7 +55,7 @@ def run_detect_only(
     model_id: Optional[str] = None,
     conf_threshold: float = DEFAULT_CONF_THRESHOLD,
     filter_edge_banners: bool = True,
-    source_lang: str = "ja",
+    source_lang: str = DEFAULT_SOURCE_LANG,
 ) -> DetectOnlyResponse:
     """Run Core DL Detector + Post-Processing + Debug Overlay without OCR or MT."""
     rgb = image.convert("RGB")
@@ -83,7 +83,7 @@ def run_detect_only(
 
 def run_full_translation(
     image: Image.Image,
-    source_lang: str = "ja",
+    source_lang: str = DEFAULT_SOURCE_LANG,
     target_lang: str = "id",
     model_id: Optional[str] = None,
     conf_threshold: float = DEFAULT_CONF_THRESHOLD,
@@ -104,15 +104,20 @@ def run_full_translation(
     )
     bubbles = det.bubbles
 
-    # Stage 2: Per-Bubble Multi-Language OCR (with empty-OCR fail-safe)
-    ocr_ms = ocr_service.process_bubbles(rgb, bubbles, source_lang=source_lang)
+    # Stage 2: Per-Bubble Multi-Language OCR (with auto-language detection & empty-OCR fail-safe)
+    ocr_ms, detected_lang = ocr_service.process_bubbles(rgb, bubbles, source_lang=source_lang)
+
+    # Re-sort reading order once auto-OCR identifies the actual language (RTL for Japanese, LTR otherwise)
+    if source_lang == "auto" and detected_lang:
+        bubbles = reorder_bubbles_reading_order(bubbles, source_lang=detected_lang)
 
     # Stage 3: Batched Machine Translation (+ in-memory cache)
-    translate_ms, cache_hits = translator_service.translate_bubbles(
+    translate_ms, cache_hits, resolved_lang = translator_service.translate_bubbles(
         bubbles,
         source_lang=source_lang,
         target_lang=target_lang,
         engine=translator_engine,
+        detected_source_lang=detected_lang,
     )
 
     # Stage 4: Background-Aware Bubble Inpainting (skipped bubbles untouched)
@@ -155,6 +160,7 @@ def run_full_translation(
         image_height=rgb.height,
         translator_engine=translator_engine,
         cache_hits=cache_hits,
+        detected_source_lang=resolved_lang or detected_lang,
     )
 
     return TranslateResponse(

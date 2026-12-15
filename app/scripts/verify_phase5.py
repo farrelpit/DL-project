@@ -20,11 +20,12 @@ from backend.services.detector import (
     RawDetection,
     draw_debug_overlay,
     filter_edge_banners,
+    reorder_bubbles_reading_order,
     sort_reading_order,
     suppress_nested_boxes,
 )
 from backend.services.inpainting import inpainting_service
-from backend.services.ocr import is_meaningful_text, normalize_english_comic_text
+from backend.services.ocr import analyze_text_script, is_meaningful_text, normalize_english_comic_text
 from backend.services.pipeline import decode_image_b64, encode_image_b64
 from backend.services.renderer import renderer_service
 
@@ -66,7 +67,21 @@ def test_ocr_helpers() -> None:
 
     norm = normalize_english_comic_text("HOLD ON! I'M CALLING THE FBI RIGHT NOW!")
     assert norm == "Hold on! I'm calling the FBI right now!", f"Unexpected normalization: {norm}"
-    print("[PASS] OCR text helpers (empty-OCR fail-safe + ALL-CAPS normalization)")
+
+    # Auto-detect script classifier checks across KO / JA / ZH / EN
+    assert analyze_text_script("今日こそ決着をつけるぞ！")["kana"] >= 5
+    assert analyze_text_script("잠깐만! 여기는 너무 위험해!")["hangul"] >= 10
+    assert analyze_text_script("你别过来！这里太危险了！")["cjk"] >= 9
+    assert analyze_text_script("HOLD ON! THE PORTAL IS OPENING!")["english"] >= 20
+
+    # Re-sorting BubbleResult objects after auto-OCR detects Japanese vs LTR
+    b_left = BubbleResult(id=1, bbox=[65, 75, 245, 315], confidence=0.94)
+    b_right = BubbleResult(id=2, bbox=[500, 60, 690, 320], confidence=0.95)
+    reordered_rtl = reorder_bubbles_reading_order([b_left, b_right], source_lang="ja")
+    assert [b.bbox[0] for b in reordered_rtl] == [500, 65] and [b.id for b in reordered_rtl] == [1, 2]
+    reordered_ltr = reorder_bubbles_reading_order(reordered_rtl, source_lang="ko")
+    assert [b.bbox[0] for b in reordered_ltr] == [65, 500] and [b.id for b in reordered_ltr] == [1, 2]
+    print("[PASS] OCR text helpers (empty-OCR fail-safe, ALL-CAPS normalization, JA/KO/ZH/EN auto-detect)")
 
 
 async def _verify_api_and_rerender(clean_img: Image.Image, bubbles: list[BubbleResult]) -> None:

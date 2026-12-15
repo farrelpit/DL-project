@@ -1,4 +1,4 @@
-export type SourceLang = "ja" | "ko" | "en" | "zh";
+export type SourceLang = "auto" | "ja" | "ko" | "zh" | "en";
 export type TargetLang = "id" | "en";
 export type TranslatorEngine = "google" | "marian_local";
 export type ViewMode = "compare" | "translated" | "debug" | "inpainted";
@@ -60,6 +60,7 @@ export interface TelemetryData {
   image_height: number;
   translator_engine: string;
   cache_hits: number;
+  detected_source_lang?: string | null;
 }
 
 export interface TranslateResponse {

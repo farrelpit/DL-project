@@ -31,7 +31,7 @@ import type {
 } from "./types";
 
 const DEFAULT_CONFIG: TranslationConfig = {
-  sourceLang: "ja",
+  sourceLang: "auto",
   targetLang: "id",
   modelId: "",
   confThreshold: 0.3,
@@ -182,7 +182,7 @@ export default function App() {
       handleFileSelected(file);
       setConfig((prev) => ({
         ...prev,
-        sourceLang: sample.source_lang,
+        sourceLang: prev.sourceLang === "auto" ? "auto" : sample.source_lang,
         targetLang: sample.target_lang,
       }));
       showToast(`Sampel dimuat: ${sample.title}`);

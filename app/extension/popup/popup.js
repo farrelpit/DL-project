@@ -4,6 +4,7 @@
   const {
     STORAGE_KEY_SETTINGS,
     STORAGE_KEY_HISTORY,
+    SETTINGS_VERSION,
     DEFAULT_SETTINGS,
     FALLBACK_MODELS,
     SOURCE_LANGS,
@@ -256,12 +257,17 @@
           )
           .join("");
 
+        const srcLabel =
+          item.sourceLang === "auto" && item.detectedSourceLang
+            ? `AUTO (${String(item.detectedSourceLang).toUpperCase()})`
+            : (item.sourceLang || "").toUpperCase();
+
         return `
           <div class="history-card">
             <div class="history-title">${escapeHtml(item.pageTitle || "Comic Page")}</div>
             <div class="history-meta">
               <span>${dt}</span>
-              <span>${(item.sourceLang || "").toUpperCase()} -> ${(item.targetLang || "").toUpperCase()}</span>
+              <span>${srcLabel} -> ${(item.targetLang || "").toUpperCase()}</span>
               <span>${t.bubbles_translated ?? 0}/${t.bubbles_detected ?? 0} bubbles</span>
               <span>${t.total_ms ? `${Math.round(t.total_ms)} ms` : ""}</span>
             </div>
@@ -402,7 +408,11 @@
 
   async function init() {
     const stored = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
-    settings = mergeSettings(stored[STORAGE_KEY_SETTINGS]);
+    const rawSettings = stored[STORAGE_KEY_SETTINGS];
+    settings = mergeSettings(rawSettings);
+    if (!rawSettings || Number(rawSettings.settingsVersion || 1) < SETTINGS_VERSION) {
+      await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: settings });
+    }
 
     try {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });

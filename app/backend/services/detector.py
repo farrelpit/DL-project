@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 from backend.config import (
     DEFAULT_CONF_THRESHOLD,
     DEFAULT_IOU_NMS,
+    DEFAULT_SOURCE_LANG,
     EDGE_BANNER_MARGIN_RATIO,
     EDGE_BANNER_MAX_ASPECT_RATIO,
     EDGE_BANNER_MIN_HEIGHT_RATIO,
@@ -197,6 +198,91 @@ def sort_reading_order(
         group_sorted = sorted(group, key=lambda b: b.x_center, reverse=is_rtl)
         ordered.extend(group_sorted)
 
+    return ordered
+
+
+def _infer_auto_reading_direction(
+    image: Image.Image,
+    detections: List[RawDetection],
+) -> str:
+    """Lightweight visual fallback for reading order when source_lang='auto' before OCR runs.
+
+    Classic B&W Manga with predominantly vertical speech bubbles reads RTL ('ja');
+    everything else defaults to LTR ('en') until OCR detects the actual language.
+    """
+    if not detections:
+        return "en"
+    vertical_count = sum(1 for d in detections if d.height > d.width * 1.12)
+    vertical_ratio = vertical_count / float(len(detections))
+    if vertical_ratio < 0.55:
+        return "en"
+
+    # Quick low-res saturation probe to distinguish B&W manga from full-color webtoons/comics
+    small = image.resize((128, 128), Image.Resampling.BILINEAR).convert("HSV")
+    sat = small.getchannel("S")
+    hist = sat.histogram()
+    total_px = max(sum(hist), 1)
+    mean_sat = sum(idx * cnt for idx, cnt in enumerate(hist)) / float(total_px)
+    return "ja" if mean_sat < 22.0 else "en"
+
+
+def reorder_bubbles_reading_order(
+    bubbles: List[BubbleResult],
+    source_lang: str,
+) -> List[BubbleResult]:
+    """Re-sort BubbleResult objects into natural reading order and reassign 1-indexed IDs."""
+    if len(bubbles) <= 1:
+        for idx, b in enumerate(bubbles, start=1):
+            b.id = idx
+        return list(bubbles)
+
+    is_rtl = source_lang == "ja"
+
+    def _y1(b: BubbleResult) -> int:
+        return b.bbox[1]
+
+    def _y2(b: BubbleResult) -> int:
+        return b.bbox[3]
+
+    def _h(b: BubbleResult) -> int:
+        return max(1, b.bbox[3] - b.bbox[1])
+
+    def _xc(b: BubbleResult) -> float:
+        return (b.bbox[0] + b.bbox[2]) / 2.0
+
+    def _yc(b: BubbleResult) -> float:
+        return (b.bbox[1] + b.bbox[3]) / 2.0
+
+    by_top = sorted(bubbles, key=lambda b: (_y1(b), _yc(b)))
+    rows: List[List[BubbleResult]] = []
+    row_spans: List[Tuple[float, float]] = []
+
+    for bubble in by_top:
+        placed = False
+        for idx, (row_y1, row_y2) in enumerate(row_spans):
+            overlap = min(_y2(bubble), row_y2) - max(_y1(bubble), row_y1)
+            min_h = max(min(_h(bubble), row_y2 - row_y1), 1.0)
+            in_band = (row_y1 <= _yc(bubble) <= row_y2) or (overlap / min_h >= 0.35)
+            if in_band:
+                rows[idx].append(bubble)
+                n = len(rows[idx])
+                avg_y1 = sum(_y1(b) for b in rows[idx]) / n
+                avg_y2 = sum(_y2(b) for b in rows[idx]) / n
+                row_spans[idx] = (avg_y1, avg_y2)
+                placed = True
+                break
+        if not placed:
+            rows.append([bubble])
+            row_spans.append((float(_y1(bubble)), float(_y2(bubble))))
+
+    rows_with_y = sorted(rows, key=lambda group: sum(_yc(b) for b in group) / len(group))
+
+    ordered: List[BubbleResult] = []
+    for group in rows_with_y:
+        ordered.extend(sorted(group, key=_xc, reverse=is_rtl))
+
+    for new_id, bubble in enumerate(ordered, start=1):
+        bubble.id = new_id
     return ordered
 
 
@@ -507,7 +593,7 @@ class DetectorService:
         model_id: Optional[str] = None,
         conf_threshold: float = DEFAULT_CONF_THRESHOLD,
         filter_edge: bool = True,
-        source_lang: str = "ja",
+        source_lang: str = DEFAULT_SOURCE_LANG,
     ) -> DetectionOutput:
         """Run YOLOv8 detection (tiled for long webtoons) + post-processing + reading order."""
         rgb = image.convert("RGB")
@@ -530,7 +616,12 @@ class DetectorService:
         else:
             after_edge, filtered_edge = after_nested, 0
 
-        ordered = sort_reading_order(after_edge, source_lang=source_lang)
+        order_lang = (
+            _infer_auto_reading_direction(rgb, after_edge)
+            if source_lang == "auto"
+            else source_lang
+        )
+        ordered = sort_reading_order(after_edge, source_lang=order_lang)
         detect_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         bubbles = [

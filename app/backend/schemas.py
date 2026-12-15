@@ -64,6 +64,7 @@ class TelemetryData(BaseModel):
     image_height: int
     translator_engine: str
     cache_hits: int = 0
+    detected_source_lang: Optional[str] = None
 
 
 class TranslateResponse(BaseModel):

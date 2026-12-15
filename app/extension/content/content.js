@@ -7,6 +7,7 @@
 
   const {
     STORAGE_KEY_SETTINGS,
+    SETTINGS_VERSION,
     FALLBACK_MODELS,
     SOURCE_LANGS,
     TARGET_LANGS,
@@ -1069,8 +1070,12 @@
 
         const desiredView = settings.viewMode || "translated";
         applyPanelDisplay(el, desiredView);
+        const detTag =
+          settings.sourceLang === "auto" && res.telemetry.detected_source_lang
+            ? `[${String(res.telemetry.detected_source_lang).toUpperCase()}] `
+            : "";
         showToast(
-          `${res.telemetry.bubbles_translated}/${res.telemetry.bubbles_detected} bubbles done (${(
+          `${detTag}${res.telemetry.bubbles_translated}/${res.telemetry.bubbles_detected} bubbles done (${(
             res.telemetry.total_ms / 1000
           ).toFixed(2)}s)`
         );
@@ -1164,7 +1169,7 @@
       btnSettings.className = "cbt-badge-btn ready";
     } else {
       badgeTop.textContent = st?.viewMode === "original" ? "ORG" : "--";
-      badgeSub.textContent = settings.sourceLang.toUpperCase();
+      badgeSub.textContent = settings.sourceLang === "auto" ? "AUTO" : settings.sourceLang.toUpperCase();
       btnSettings.className = `cbt-badge-btn ${healthData?.ready_for_inference === false ? "offline" : ""}`;
     }
   }
@@ -1392,12 +1397,15 @@
       });
     } else if (activeDrawerTab === "bubbles") {
       const bubbles = st?.bubbles || [];
+      const detectedTag = st?.telemetry?.detected_source_lang
+        ? ` • ${String(st.telemetry.detected_source_lang).toUpperCase()}`
+        : "";
       drawerBody.innerHTML = !bubbles.length
         ? `<div style="padding:20px 10px;text-align:center;font-size:11.5px;color:#7f8591;">
             No OCR or translation results yet.<br/>Click Translate on the floating bar first.
            </div>`
         : `
-          <div class="cbt-section-label">Detected Bubbles (${bubbles.length})</div>
+          <div class="cbt-section-label">Detected Bubbles (${bubbles.length}${detectedTag})</div>
           ${bubbles
             .map(
               (b) => `
@@ -1678,7 +1686,11 @@
 
   async function init() {
     const stored = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
-    settings = mergeSettings(stored[STORAGE_KEY_SETTINGS]);
+    const rawSettings = stored[STORAGE_KEY_SETTINGS];
+    settings = mergeSettings(rawSettings);
+    if (!rawSettings || Number(rawSettings.settingsVersion || 1) < SETTINGS_VERSION) {
+      await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: settings });
+    }
     mountShadowHost();
     scanPanels();
     refreshHealth(false);

@@ -16,7 +16,7 @@ Browser extension (Manifest V3 untuk Chrome / Edge / Brave) yang mengubah pipeli
    - **Opsi disesuaikan dengan GitHub (`app/backend/config.py`):**
      - **Model Detector:** `YOLOv8s exp5 (All-Domain + Dark)`, `YOLOv8n exp1 (Fast CPU)`, `YOLOv8s exp4 (Baseline)`, `YOLOv8n exp2 (Color-Aug)`.
      - **Translator Engine:** `Online Batch (Google/MyMemory)` atau `Local MarianMT (Offline)`.
-     - **Source Language:** `ja` (Manga RTL), `ko` (Manhwa LTR), `en` (Western Comic LTR), `zh` (Manhua LTR).
+     - **Source Language:** `auto` (Auto Detect — default, memilih otomatis antara Korea / Jepang / Mandarin / Inggris), `ja` (Manga RTL), `ko` (Manhwa LTR), `zh` (Manhua LTR), `en` (Comic LTR).
      - **Target Language:** `id` (Indonesia), `en` (Inggris).
      - **More Options:** `Auto Translate`, `Edge Banner Filter` (filter watermark 4% tepi atas/bawah), `Debug Overlay`, `Floating Toolbar`.
      - **Advanced Options:** `Confidence Threshold` (`0.15 – 0.85`, default `0.30`), `Output View Mode`, `Min Panel Size (px)`.
