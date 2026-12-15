@@ -31,6 +31,7 @@
   let advancedOpen = false;
   let toolbarCollapsed = false;
   let positionRaf = null;
+  let autoScanTimer = null;
   let autoQueueRunning = false;
   const autoQueue = [];
 
@@ -816,14 +817,14 @@
     if (el.tagName === "IMG") {
       const src = el.currentSrc || el.src || "";
       if (!src || src.startsWith("data:image/svg+xml")) return false;
+      // Wait for real decoded dimensions so lazy-load placeholders (0px or 1x1 gif) aren't prematurely registered
+      if (!el.complete || !el.naturalWidth || !el.naturalHeight) return false;
       const rect = el.getBoundingClientRect();
-      const natW = el.naturalWidth || rect.width;
-      const natH = el.naturalHeight || rect.height;
       return (
         rect.width >= settings.minImageSize &&
         rect.height >= settings.minImageSize &&
-        natW >= settings.minImageSize &&
-        natH >= settings.minImageSize
+        el.naturalWidth >= settings.minImageSize &&
+        el.naturalHeight >= settings.minImageSize
       );
     }
     if (el.tagName === "CANVAS") {
@@ -847,11 +848,8 @@
         if (el.getAttribute("data-cbt-managed") === "true") return;
         registerPanel(el);
         schedulePositionUpdate();
-        if (settings.autoTranslate) {
-          const r = el.getBoundingClientRect();
-          if (r.bottom > -250 && r.top < window.innerHeight + 350) {
-            enqueueAutoTranslate(el);
-          }
+        if (settings.autoTranslate && isHostEnabled(settings, HOST_NAME)) {
+          scheduleAutoScan(120);
         }
       },
       { passive: true }
@@ -860,25 +858,53 @@
 
   function registerPanel(el) {
     if (el && el.tagName === "IMG") watchImageLoad(el);
-    if (!PANEL_LIST.has(el) && isCandidatePanel(el)) {
-      PANEL_LIST.add(el);
-      if (!PANEL_STATE.has(el)) {
-        PANEL_STATE.set(el, {
-          status: "idle", // "idle" | "translating" | "done" | "error"
-          viewMode: settings.viewMode || "translated",
-          originalSrc: el.tagName === "IMG" ? el.currentSrc || el.src : null,
-          originalSrcset: el.tagName === "IMG" ? el.getAttribute("srcset") : null,
-          originalCanvasDataUrl: null,
-          translatedB64: null,
-          debugB64: null,
-          inpaintedB64: null,
-          bubbles: [],
-          telemetry: null,
-          error: null,
-        });
+    if (!isCandidatePanel(el)) return;
+
+    if (PANEL_LIST.has(el)) {
+      // Refresh state if an unmanaged lazy-loaded image swapped from a placeholder to its real URL
+      if (el.tagName === "IMG" && el.getAttribute("data-cbt-managed") !== "true") {
+        const st = PANEL_STATE.get(el);
+        const current = el.currentSrc || el.src || "";
+        if (
+          st &&
+          st.status !== "translating" &&
+          current &&
+          !current.startsWith("data:image/") &&
+          current !== st.originalSrc
+        ) {
+          st.originalSrc = current;
+          st.originalSrcAttr = el.getAttribute("src");
+          st.originalSrcset = el.getAttribute("srcset");
+          st.status = "idle";
+          st.translatedB64 = null;
+          st.debugB64 = null;
+          st.inpaintedB64 = null;
+          st.bubbles = [];
+          st.telemetry = null;
+          st.error = null;
+        }
       }
-      intersectionObserver.observe(el);
+      return;
     }
+
+    PANEL_LIST.add(el);
+    if (!PANEL_STATE.has(el)) {
+      PANEL_STATE.set(el, {
+        status: "idle", // "idle" | "translating" | "done" | "error"
+        viewMode: settings.viewMode || "translated",
+        originalSrc: el.tagName === "IMG" ? el.currentSrc || el.src : null,
+        originalSrcAttr: el.tagName === "IMG" ? el.getAttribute("src") : null,
+        originalSrcset: el.tagName === "IMG" ? el.getAttribute("srcset") : null,
+        originalCanvasDataUrl: null,
+        translatedB64: null,
+        debugB64: null,
+        inpaintedB64: null,
+        bubbles: [],
+        telemetry: null,
+        error: null,
+      });
+    }
+    intersectionObserver.observe(el);
   }
 
   function scanPanels() {
@@ -964,6 +990,22 @@
     });
   }
 
+  function togglePictureSources(imgEl, hideSources) {
+    const parent = imgEl?.parentElement;
+    if (!parent || parent.tagName !== "PICTURE") return;
+    parent.querySelectorAll(":scope > source").forEach((srcEl) => {
+      if (hideSources) {
+        if (srcEl.hasAttribute("srcset") && srcEl.dataset.cbtOrigSrcset === undefined) {
+          srcEl.dataset.cbtOrigSrcset = srcEl.getAttribute("srcset") || "";
+        }
+        srcEl.removeAttribute("srcset");
+      } else if (srcEl.dataset.cbtOrigSrcset !== undefined) {
+        srcEl.setAttribute("srcset", srcEl.dataset.cbtOrigSrcset);
+        delete srcEl.dataset.cbtOrigSrcset;
+      }
+    });
+  }
+
   function applyPanelDisplay(el, mode) {
     const st = PANEL_STATE.get(el);
     if (!st) return;
@@ -978,9 +1020,13 @@
     if (!targetSrc) return;
 
     if (el.tagName === "IMG") {
-      el.setAttribute("data-cbt-managed", mode === "original" ? "false" : "true");
-      if (mode === "original" && st.originalSrcset !== null) {
-        el.setAttribute("srcset", st.originalSrcset);
+      const isOriginal = mode === "original";
+      el.setAttribute("data-cbt-managed", isOriginal ? "false" : "true");
+      togglePictureSources(el, !isOriginal);
+      if (isOriginal) {
+        if (st.originalSrcset !== null) {
+          el.setAttribute("srcset", st.originalSrcset);
+        }
       } else if (el.hasAttribute("srcset")) {
         el.removeAttribute("srcset");
       }
@@ -1090,17 +1136,56 @@
       if (settingsPopoverOpen && activeDrawerTab === "bubbles") {
         renderDrawerBody();
       }
+      if (settings.autoTranslate && isHostEnabled(settings, HOST_NAME) && !autoQueueRunning) {
+        scheduleAutoScan(250);
+      }
+    }
+  }
+
+  function resetErroredPanelsForAuto() {
+    for (const el of PANEL_LIST) {
+      const st = PANEL_STATE.get(el);
+      if (st && st.status === "error") {
+        st.status = "idle";
+        st.error = null;
+      }
     }
   }
 
   function enqueueAutoTranslate(el) {
     if (!settings.autoTranslate || !isHostEnabled(settings, HOST_NAME)) return;
+    if (!el || !el.isConnected) return;
     const st = PANEL_STATE.get(el);
-    if (!st || st.status === "done" || st.status === "translating") return;
+    if (!st || st.status !== "idle") return;
     if (!autoQueue.includes(el)) {
       autoQueue.push(el);
       processAutoQueue();
     }
+  }
+
+  function pickNextQueuedPanel() {
+    let bestIdx = -1;
+    let bestRank = Infinity;
+    const vh = window.innerHeight || 900;
+    for (let i = 0; i < autoQueue.length; i++) {
+      const el = autoQueue[i];
+      if (!el || !el.isConnected) continue;
+      const st = PANEL_STATE.get(el);
+      if (!st || st.status !== "idle") continue;
+      const r = el.getBoundingClientRect();
+      // Prioritize panels currently visible in viewport (top-to-bottom), then upcoming panels below
+      const inView = r.bottom > 0 && r.top < vh;
+      const rank = inView ? r.top : r.top >= vh ? 100000 + r.top : 200000 + Math.abs(r.bottom);
+      if (rank < bestRank) {
+        bestRank = rank;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) {
+      autoQueue.length = 0;
+      return null;
+    }
+    return autoQueue.splice(bestIdx, 1)[0];
   }
 
   async function processAutoQueue() {
@@ -1108,25 +1193,63 @@
     autoQueueRunning = true;
     try {
       while (autoQueue.length > 0 && settings.autoTranslate && isHostEnabled(settings, HOST_NAME)) {
-        const nextEl = autoQueue.shift();
-        if (nextEl && nextEl.isConnected) {
+        const nextEl = pickNextQueuedPanel();
+        if (!nextEl) break;
+        if (nextEl.isConnected) {
           await translatePanel(nextEl);
         }
       }
     } finally {
       autoQueueRunning = false;
+      if (settings.autoTranslate && isHostEnabled(settings, HOST_NAME)) {
+        scheduleAutoScan(250);
+      }
     }
   }
 
+  function scheduleAutoScan(delayMs = 250) {
+    if (!settings.autoTranslate || !isHostEnabled(settings, HOST_NAME)) return;
+    if (autoScanTimer) return;
+    autoScanTimer = setTimeout(() => {
+      autoScanTimer = null;
+      queueVisiblePanelsForAuto();
+    }, delayMs);
+  }
+
   function queueVisiblePanelsForAuto() {
-    if (!settings.autoTranslate) return;
-    for (const el of PANEL_LIST) {
-      if (!el.isConnected) continue;
+    if (!settings.autoTranslate || !isHostEnabled(settings, HOST_NAME)) return;
+    scanPanels();
+    const vh = window.innerHeight || 900;
+    const candidates = [];
+    for (const el of Array.from(PANEL_LIST)) {
+      if (!el.isConnected) {
+        PANEL_LIST.delete(el);
+        continue;
+      }
+      const st = PANEL_STATE.get(el);
+      if (!st || st.status !== "idle") continue;
       const r = el.getBoundingClientRect();
-      if (r.bottom > -200 && r.top < window.innerHeight + 300) {
-        enqueueAutoTranslate(el);
+      // Pre-translate current viewport plus upcoming ~2 screens below so scrolling is seamless
+      if (r.bottom > -400 && r.top < vh + 1800) {
+        candidates.push({ el, top: r.top });
       }
     }
+    candidates.sort((a, b) => a.top - b.top);
+    for (const item of candidates) {
+      enqueueAutoTranslate(item.el);
+    }
+  }
+
+  function getVisiblePanelsSorted() {
+    scanPanels();
+    const vh = window.innerHeight || 900;
+    return Array.from(PANEL_LIST)
+      .filter((el) => {
+        if (!el.isConnected) return false;
+        const r = el.getBoundingClientRect();
+        return r.bottom > 0 && r.top < vh;
+      })
+      .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
   }
 
   function renderToolbarState() {
@@ -1334,10 +1457,17 @@
         saveSettings({ targetLang: e.target.value });
       });
 
-      drawerBody.querySelector("#pill-auto")?.addEventListener("click", () => {
+      drawerBody.querySelector("#pill-auto")?.addEventListener("click", async () => {
         const next = !settings.autoTranslate;
-        saveSettings({ autoTranslate: next });
-        if (next) queueVisiblePanelsForAuto();
+        await saveSettings({ autoTranslate: next });
+        if (next) {
+          resetErroredPanelsForAuto();
+          queueVisiblePanelsForAuto();
+          showToast("Auto Translate: ON — translating panels continuously");
+        } else {
+          autoQueue.length = 0;
+          showToast("Auto Translate: OFF");
+        }
       });
       drawerBody.querySelector("#pill-edge")?.addEventListener("click", () => {
         saveSettings({ filterEdgeBanners: !settings.filterEdgeBanners });
@@ -1378,10 +1508,7 @@
       });
 
       drawerBody.querySelector("#act-translate-visible")?.addEventListener("click", async () => {
-        const targets = Array.from(PANEL_LIST).filter((el) => {
-          const r = el.getBoundingClientRect();
-          return el.isConnected && r.bottom > 0 && r.top < window.innerHeight;
-        });
+        const targets = getVisiblePanelsSorted();
         if (!targets.length) {
           showToast("No visible comic images found.", true);
           return;
@@ -1496,8 +1623,14 @@
   btnAuto.addEventListener("click", async () => {
     const next = !settings.autoTranslate;
     await saveSettings({ autoTranslate: next });
-    showToast(next ? "Auto Translate: ON" : "Auto Translate: OFF");
-    if (next) queueVisiblePanelsForAuto();
+    if (next) {
+      resetErroredPanelsForAuto();
+      queueVisiblePanelsForAuto();
+      showToast("Auto Translate: ON — translating panels continuously");
+    } else {
+      autoQueue.length = 0;
+      showToast("Auto Translate: OFF");
+    }
   });
 
   btnDownload.addEventListener("click", async () => {
@@ -1595,14 +1728,17 @@
   // Observers for lazy-loaded webtoons & scrolling
   const intersectionObserver = new IntersectionObserver(
     (entries) => {
+      let sawIntersecting = false;
       for (const entry of entries) {
-        if (entry.isIntersecting && settings.autoTranslate) {
+        if (entry.isIntersecting && settings.autoTranslate && isHostEnabled(settings, HOST_NAME)) {
+          sawIntersecting = true;
           enqueueAutoTranslate(entry.target);
         }
       }
+      if (sawIntersecting) scheduleAutoScan(180);
       schedulePositionUpdate();
     },
-    { rootMargin: "220px 0px" }
+    { rootMargin: "400px 0px 1400px 0px" }
   );
 
   const mutationObserver = new MutationObserver((mutations) => {
@@ -1610,8 +1746,25 @@
     for (const m of mutations) {
       if (m.type === "attributes" && m.target instanceof Element) {
         const el = m.target;
-        if (el.getAttribute("data-cbt-managed") === "true") continue;
         if (el.tagName === "IMG") {
+          const st = PANEL_STATE.get(el);
+          const curSrc = el.getAttribute("src") || "";
+          if (el.getAttribute("data-cbt-managed") === "true" && st) {
+            if (curSrc.startsWith("data:image/")) continue;
+            const isOrig = curSrc === st.originalSrc || (st.originalSrcAttr && curSrc === st.originalSrcAttr);
+            if (curSrc && isOrig && st.status === "done" && st.viewMode !== "original") {
+              // Site lazy-loader tried to revert src back to originalSrc — keep translated display
+              applyPanelDisplay(el, st.viewMode);
+              continue;
+            }
+            if (curSrc && !isOrig) {
+              // SPA chapter/page swap on the same <img> element
+              el.setAttribute("data-cbt-managed", "false");
+              registerPanel(el);
+              added = true;
+            }
+            continue;
+          }
           registerPanel(el);
           added = true;
         }
@@ -1631,7 +1784,12 @@
         }
       }
     }
-    if (added) schedulePositionUpdate();
+    if (added) {
+      schedulePositionUpdate();
+      if (settings.autoTranslate && isHostEnabled(settings, HOST_NAME)) {
+        scheduleAutoScan(200);
+      }
+    }
   });
 
   // Listen to storage updates from Extension Popup
@@ -1643,7 +1801,10 @@
     if (settingsPopoverOpen) renderDrawerBody();
     schedulePositionUpdate();
     if (!prevAuto && settings.autoTranslate) {
+      resetErroredPanelsForAuto();
       queueVisiblePanelsForAuto();
+    } else if (prevAuto && !settings.autoTranslate) {
+      autoQueue.length = 0;
     }
   });
 
@@ -1652,19 +1813,11 @@
     if (msg?.type === "CBT_PAGE_ACTION") {
       (async () => {
         if (msg.action === "translate_visible") {
-          scanPanels();
-          const targets = Array.from(PANEL_LIST).filter((el) => {
-            const r = el.getBoundingClientRect();
-            return el.isConnected && r.bottom > 0 && r.top < window.innerHeight;
-          });
+          const targets = getVisiblePanelsSorted();
           for (const el of targets) await translatePanel(el);
           sendResponse({ ok: true, count: targets.length });
         } else if (msg.action === "detect_visible") {
-          scanPanels();
-          const targets = Array.from(PANEL_LIST).filter((el) => {
-            const r = el.getBoundingClientRect();
-            return el.isConnected && r.bottom > 0 && r.top < window.innerHeight;
-          });
+          const targets = getVisiblePanelsSorted();
           for (const el of targets) await translatePanel(el, { detectOnly: true, force: true });
           sendResponse({ ok: true, count: targets.length });
         } else if (msg.action === "restore_all") {
@@ -1684,6 +1837,13 @@
     }
   });
 
+  function handleViewportChange() {
+    schedulePositionUpdate();
+    if (settings.autoTranslate && isHostEnabled(settings, HOST_NAME)) {
+      scheduleAutoScan(250);
+    }
+  }
+
   async function init() {
     const stored = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
     const rawSettings = stored[STORAGE_KEY_SETTINGS];
@@ -1700,15 +1860,28 @@
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["src", "srcset"],
+        attributeFilter: ["src", "srcset", "data-src"],
       });
     }
-    window.addEventListener("scroll", schedulePositionUpdate, { passive: true });
-    window.addEventListener("resize", schedulePositionUpdate, { passive: true });
+    window.addEventListener("scroll", handleViewportChange, { passive: true });
+    document.addEventListener("scroll", handleViewportChange, { passive: true, capture: true });
+    window.addEventListener("resize", handleViewportChange, { passive: true });
     window.addEventListener("load", () => {
       scanPanels();
       if (settings.autoTranslate) queueVisiblePanelsForAuto();
     });
+
+    // Lightweight heartbeat catches lazy-loaded panels that finish decoding without DOM mutations
+    setInterval(() => {
+      if (
+        !document.hidden &&
+        settings.autoTranslate &&
+        isHostEnabled(settings, HOST_NAME) &&
+        !autoQueueRunning
+      ) {
+        queueVisiblePanelsForAuto();
+      }
+    }, 1500);
 
     if (settings.autoTranslate) {
       queueVisiblePanelsForAuto();

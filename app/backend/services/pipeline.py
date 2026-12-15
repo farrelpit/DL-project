@@ -127,6 +127,7 @@ def run_full_translation(
         if meta is not None:
             b.bg_color = meta.bg_color_rgb
             b.is_dark_bubble = meta.is_dark_bubble
+            b.text_box = meta.text_box
 
     # Stage 5: Smart Comic Text Rendering (Elliptical inset + Binary-Search wrap + Auto-Contrast)
     translated_img, font_sizes, render_ms = renderer_service.render_bubbles(inpainted_img, bubbles)

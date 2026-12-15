@@ -38,6 +38,7 @@ export interface BubbleResult {
   skip_reason: string | null;
   is_dark_bubble: boolean;
   bg_color: [number, number, number];
+  text_box?: [number, number, number, number] | null;
   font_size_used: number | null;
 }
 
@@ -90,6 +91,7 @@ export interface RerenderBubbleInput {
   skipped: boolean;
   is_dark_bubble: boolean;
   bg_color: [number, number, number];
+  text_box?: [number, number, number, number] | null;
 }
 
 export interface RerenderResponse {

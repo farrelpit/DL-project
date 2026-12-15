@@ -264,6 +264,7 @@ export default function App() {
           skipped: b.skipped,
           is_dark_bubble: b.is_dark_bubble,
           bg_color: b.bg_color,
+          text_box: b.text_box ?? null,
         })),
       );
       setTranslatedB64(res.translated_image_b64);

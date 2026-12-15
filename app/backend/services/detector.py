@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import cv2
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from backend.config import (
@@ -224,6 +226,177 @@ def _infer_auto_reading_direction(
     total_px = max(sum(hist), 1)
     mean_sat = sum(idx * cnt for idx, cnt in enumerate(hist)) / float(total_px)
     return "ja" if mean_sat < 22.0 else "en"
+
+
+def _expand_clipped_colored_windows(
+    image: Image.Image,
+    detections: List[RawDetection],
+) -> List[RawDetection]:
+    """Expand YOLOv8 boxes that sliced through wide saturated colored Manhwa system windows.
+
+    YOLOv8 sometimes crops the left/right edge of very wide translucent blue/red/gold
+    Manhwa UI windows, leaving 1-3 characters outside the detected box. When a detected
+    box is predominantly chromatic (high HSV saturation) and its boundary strip still sits
+    deep inside the same hue, march outward until the window's outer border is reached.
+    """
+    if not detections:
+        return []
+
+    rgb = np.array(image.convert("RGB"))
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    img_h, img_w = hsv.shape[:2]
+    H = hsv[:, :, 0]
+    S = hsv[:, :, 1]
+    V = hsv[:, :, 2]
+
+    expanded: List[RawDetection] = []
+    for idx, det in enumerate(detections):
+        x1, y1, x2, y2 = det.x1, det.y1, det.x2, det.y2
+        w = x2 - x1
+        h = y2 - y1
+        if w < 40 or h < 30:
+            expanded.append(det)
+            continue
+
+        roi_h = H[y1:y2, x1:x2]
+        roi_s = S[y1:y2, x1:x2]
+        roi_v = V[y1:y2, x1:x2]
+        sat_mask = (roi_s >= 70) & (roi_v >= 55)
+        if float(np.mean(sat_mask)) < 0.42:
+            expanded.append(det)
+            continue
+
+        # Circular mean hue (OpenCV H is 0..179 representing 0..360 deg)
+        angles = roi_h[sat_mask].astype(np.float64) * (2.0 * np.pi / 180.0)
+        dom_hue = (np.arctan2(np.mean(np.sin(angles)), np.mean(np.cos(angles))) % (2.0 * np.pi)) * (
+            180.0 / (2.0 * np.pi)
+        )
+        dom_hue_i = int(round(dom_hue)) % 180
+
+        def _hue_match(h_sl: np.ndarray, s_sl: np.ndarray, v_sl: np.ndarray) -> np.ndarray:
+            dh = np.abs(h_sl.astype(np.int16) - dom_hue_i)
+            dh = np.minimum(dh, 180 - dh)
+            return (s_sl >= 55) & (v_sl >= 50) & (dh <= 24)
+
+        cy1 = y1 + int(h * 0.12)
+        cy2 = max(cy1 + 1, y2 - int(h * 0.12))
+
+        # Horizontal collision limits from sibling detections on the same vertical band
+        left_limit = max(0, x1 - int(w * 0.70))
+        right_limit = min(img_w - 1, x2 + int(w * 0.70))
+        for j, other in enumerate(detections):
+            if j == idx:
+                continue
+            ov_y = min(y2, other.y2) - max(y1, other.y1)
+            if ov_y <= 0 or ov_y / float(min(h, max(1, other.height))) < 0.35:
+                continue
+            if other.x2 <= x1 + 8:
+                left_limit = max(left_limit, other.x2 + 2)
+            if other.x1 >= x2 - 8:
+                right_limit = min(right_limit, other.x1 - 2)
+
+        new_x1, new_y1, new_x2, new_y2 = x1, y1, x2, y2
+
+        # Expand LEFT if interior left edge strip is still deep inside the same colored window
+        left_strip_ok = float(
+            np.mean(_hue_match(H[cy1:cy2, x1 : min(x2, x1 + 6)], S[cy1:cy2, x1 : min(x2, x1 + 6)], V[cy1:cy2, x1 : min(x2, x1 + 6)]))
+        )
+        if left_strip_ok >= 0.45 and x1 > left_limit:
+            last_ok = x1
+            miss = 0
+            hit_boundary = False
+            for x in range(x1 - 1, left_limit - 1, -1):
+                ratio = float(np.mean(_hue_match(H[cy1:cy2, x], S[cy1:cy2, x], V[cy1:cy2, x])))
+                if ratio >= 0.30:
+                    last_ok = x
+                    miss = 0
+                else:
+                    miss += 1
+                    if miss > 8:
+                        hit_boundary = True
+                        break
+            if last_ok < x1 and (hit_boundary or last_ok > 0):
+                new_x1 = max(0, last_ok - 6)
+
+        # Expand RIGHT if interior right edge strip is still deep inside the same colored window
+        right_strip_ok = float(
+            np.mean(_hue_match(H[cy1:cy2, max(x1, x2 - 6) : x2], S[cy1:cy2, max(x1, x2 - 6) : x2], V[cy1:cy2, max(x1, x2 - 6) : x2]))
+        )
+        if right_strip_ok >= 0.45 and x2 < right_limit:
+            last_ok = x2 - 1
+            miss = 0
+            hit_boundary = False
+            for x in range(x2, right_limit + 1):
+                ratio = float(np.mean(_hue_match(H[cy1:cy2, x], S[cy1:cy2, x], V[cy1:cy2, x])))
+                if ratio >= 0.30:
+                    last_ok = x
+                    miss = 0
+                else:
+                    miss += 1
+                    if miss > 8:
+                        hit_boundary = True
+                        break
+            if last_ok >= x2 and (hit_boundary or last_ok < img_w - 1):
+                new_x2 = min(img_w, last_ok + 7)
+
+        # Check TOP / BOTTOM edges with updated horizontal span
+        new_w = max(1, new_x2 - new_x1)
+        cx1 = new_x1 + int(new_w * 0.12)
+        cx2 = max(cx1 + 1, new_x2 - int(new_w * 0.12))
+
+        top_limit = max(0, y1 - int(h * 0.50))
+        top_strip_ok = float(
+            np.mean(_hue_match(H[y1 : min(y2, y1 + 6), cx1:cx2], S[y1 : min(y2, y1 + 6), cx1:cx2], V[y1 : min(y2, y1 + 6), cx1:cx2]))
+        )
+        if top_strip_ok >= 0.45 and y1 > top_limit:
+            last_ok = y1
+            miss = 0
+            hit_boundary = False
+            for y in range(y1 - 1, top_limit - 1, -1):
+                ratio = float(np.mean(_hue_match(H[y, cx1:cx2], S[y, cx1:cx2], V[y, cx1:cx2])))
+                if ratio >= 0.30:
+                    last_ok = y
+                    miss = 0
+                else:
+                    miss += 1
+                    if miss > 6:
+                        hit_boundary = True
+                        break
+            if last_ok < y1 and (hit_boundary or last_ok > 0):
+                new_y1 = max(0, last_ok - 6)
+
+        bot_limit = min(img_h - 1, y2 + int(h * 0.50))
+        bot_strip_ok = float(
+            np.mean(_hue_match(H[max(y1, y2 - 6) : y2, cx1:cx2], S[max(y1, y2 - 6) : y2, cx1:cx2], V[max(y1, y2 - 6) : y2, cx1:cx2]))
+        )
+        if bot_strip_ok >= 0.45 and y2 < bot_limit:
+            last_ok = y2 - 1
+            miss = 0
+            hit_boundary = False
+            for y in range(y2, bot_limit + 1):
+                ratio = float(np.mean(_hue_match(H[y, cx1:cx2], S[y, cx1:cx2], V[y, cx1:cx2])))
+                if ratio >= 0.30:
+                    last_ok = y
+                    miss = 0
+                else:
+                    miss += 1
+                    if miss > 6:
+                        hit_boundary = True
+                        break
+            if last_ok >= y2 and (hit_boundary or last_ok < img_h - 1):
+                new_y2 = min(img_h, last_ok + 7)
+
+        expanded.append(
+            RawDetection(
+                x1=new_x1,
+                y1=new_y1,
+                x2=new_x2,
+                y2=new_y2,
+                confidence=det.confidence,
+            )
+        )
+
+    return expanded
 
 
 def reorder_bubbles_reading_order(
@@ -616,12 +789,14 @@ class DetectorService:
         else:
             after_edge, filtered_edge = after_nested, 0
 
+        after_expand = _expand_clipped_colored_windows(rgb, after_edge)
+
         order_lang = (
-            _infer_auto_reading_direction(rgb, after_edge)
+            _infer_auto_reading_direction(rgb, after_expand)
             if source_lang == "auto"
             else source_lang
         )
-        ordered = sort_reading_order(after_edge, source_lang=order_lang)
+        ordered = sort_reading_order(after_expand, source_lang=order_lang)
         detect_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         bubbles = [

@@ -42,6 +42,14 @@ class BubbleResult(BaseModel):
     skip_reason: Optional[str] = None
     is_dark_bubble: bool = False
     bg_color: List[int] = Field(default_factory=lambda: [255, 255, 255], description="Estimated RGB background")
+    text_box: Optional[List[int]] = Field(
+        default=None,
+        description="Safe interior [tx1, ty1, tx2, ty2] inside the bubble contour (ignoring speech tails)",
+    )
+    ocr_boxes: List[List[int]] = Field(
+        default_factory=list,
+        description="Detected page-space text-line boxes [x1, y1, x2, y2] used for surgical inpainting",
+    )
     font_size_used: Optional[int] = None
 
 
@@ -94,6 +102,7 @@ class RerenderBubbleInput(BaseModel):
     skipped: bool = False
     is_dark_bubble: bool = False
     bg_color: List[int] = Field(default_factory=lambda: [255, 255, 255])
+    text_box: Optional[List[int]] = None
 
 
 class RerenderRequest(BaseModel):

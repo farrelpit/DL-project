@@ -131,7 +131,6 @@ def normalize_english_comic_text(text: str) -> str:
 
     lowered = cleaned.lower()
 
-    # Capitalize start of sentence and after sentence-ending punctuation
     chars = list(lowered)
     cap_next = True
     for i, ch in enumerate(chars):
@@ -142,7 +141,6 @@ def normalize_english_comic_text(text: str) -> str:
             cap_next = True
     sentence = "".join(chars)
 
-    # Restore standalone "I", contractions ("I'm", "I've", "I'll", "I'd"), and known acronyms
     sentence = re.sub(r"\bi(?=(?:'[a-z]+|\b))", "I", sentence)
 
     def _restore_token(match: re.Match[str]) -> str:
@@ -155,11 +153,19 @@ def normalize_english_comic_text(text: str) -> str:
     return sentence
 
 
-def _prepare_bubble_crop(image: Image.Image, bbox: List[int]) -> Image.Image:
-    """Crop speech bubble with generous padding (protects tight boxes) and upscale tiny crops."""
+@dataclass
+class _CropMeta:
+    crop: Image.Image
+    origin_x: int
+    origin_y: int
+    scale: float
+
+
+def _prepare_bubble_crop_with_meta(image: Image.Image, bbox: List[int]) -> _CropMeta:
+    """Crop speech bubble with generous padding (protects tight YOLO boxes) and track exact page mapping."""
     img_w, img_h = image.size
     x1, y1, x2, y2 = bbox
-    pad = 6
+    pad = 10
     cx1 = max(0, x1 - pad)
     cy1 = max(0, y1 - pad)
     cx2 = min(img_w, x2 + pad)
@@ -167,16 +173,104 @@ def _prepare_bubble_crop(image: Image.Image, bbox: List[int]) -> Image.Image:
 
     crop = image.crop((cx1, cy1, cx2, cy2)).convert("RGB")
     w, h = crop.size
+    scale = 1.0
     if min(w, h) < 56 and max(w, h) > 0:
-        scale = 2
-        crop = crop.resize((w * scale, h * scale), Image.Resampling.BICUBIC)
-    return crop
+        scale = 2.0
+        crop = crop.resize((int(w * scale), int(h * scale)), Image.Resampling.BICUBIC)
+    return _CropMeta(crop=crop, origin_x=cx1, origin_y=cy1, scale=scale)
+
+
+def _prepare_bubble_crop(image: Image.Image, bbox: List[int]) -> Image.Image:
+    """Crop speech bubble with generous padding and upscale tiny crops."""
+    return _prepare_bubble_crop_with_meta(image, bbox).crop
 
 
 def _is_dark_crop(crop: Image.Image) -> bool:
-    """Return True if the bubble crop has a dark background (white text on black/smoky bubble)."""
+    """Return True if the bubble crop has a dark OR glowing colored background with bright white text."""
+    arr = np.array(crop.convert("RGB"))
     gray = np.array(crop.convert("L"))
-    return bool(float(np.median(gray)) < 115.0)
+    if float(np.median(gray)) < 118.0:
+        return True
+    # Catch glowing colored Manhwa system windows (bright cyan/blue/red/green with white text):
+    # min(R,G,B) is low on saturated backgrounds while white text has high min(R,G,B) (>200).
+    min_rgb = np.min(arr, axis=2)
+    med_min = float(np.median(min_rgb))
+    p98_min = float(np.percentile(min_rgb, 98.0))
+    return bool(med_min < 105.0 and (p98_min - med_min) >= 85.0)
+
+
+def _is_colored_white_text_crop(crop: Image.Image) -> bool:
+    """Return True if crop looks like white text on a saturated colored background (e.g. blue system window)."""
+    arr = np.array(crop.convert("RGB"))
+    min_rgb = np.min(arr, axis=2)
+    max_rgb = np.max(arr, axis=2)
+    med_sat_diff = float(np.median(max_rgb.astype(np.int16) - min_rgb.astype(np.int16)))
+    med_min = float(np.median(min_rgb))
+    p98_min = float(np.percentile(min_rgb, 98.0))
+    return bool(med_sat_diff >= 45.0 and med_min < 115.0 and (p98_min - med_min) >= 85.0)
+
+
+def _extract_white_text_image(crop: Image.Image) -> Image.Image:
+    """Turn white text on ANY colored/dark background into crisp black text on pure white via 255 - min(R,G,B)."""
+    arr = np.array(crop.convert("RGB"))
+    inv_min = (255 - np.min(arr, axis=2)).astype(np.uint8)
+    rgb = np.stack([inv_min, inv_min, inv_min], axis=2)
+    return ImageOps.autocontrast(Image.fromarray(rgb), cutoff=1)
+
+
+def _boxes_to_page_coords(
+    h_boxes: Sequence[Sequence[int]],
+    f_boxes: Sequence[Any],
+    meta: _CropMeta,
+    img_w: int,
+    img_h: int,
+) -> List[List[int]]:
+    """Map CRAFT crop-local text boxes back into page-space [x1, y1, x2, y2] coordinates."""
+    page_boxes: List[List[int]] = []
+    inv_s = 1.0 / max(meta.scale, 1e-6)
+
+    for box in h_boxes:
+        if len(box) < 4:
+            continue
+        lx1, lx2, ly1, ly2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+        px1 = max(0, min(img_w - 1, int(round(meta.origin_x + lx1 * inv_s))))
+        py1 = max(0, min(img_h - 1, int(round(meta.origin_y + ly1 * inv_s))))
+        px2 = max(px1 + 1, min(img_w, int(round(meta.origin_x + lx2 * inv_s))))
+        py2 = max(py1 + 1, min(img_h, int(round(meta.origin_y + ly2 * inv_s))))
+        if (px2 - px1) >= 4 and (py2 - py1) >= 4:
+            page_boxes.append([px1, py1, px2, py2])
+
+    for quad in f_boxes:
+        try:
+            xs = [float(pt[0]) for pt in quad]
+            ys = [float(pt[1]) for pt in quad]
+            px1 = max(0, min(img_w - 1, int(round(meta.origin_x + min(xs) * inv_s))))
+            py1 = max(0, min(img_h - 1, int(round(meta.origin_y + min(ys) * inv_s))))
+            px2 = max(px1 + 1, min(img_w, int(round(meta.origin_x + max(xs) * inv_s))))
+            py2 = max(py1 + 1, min(img_h, int(round(meta.origin_y + max(ys) * inv_s))))
+            if (px2 - px1) >= 4 and (py2 - py1) >= 4:
+                page_boxes.append([px1, py1, px2, py2])
+        except Exception:
+            continue
+
+    return page_boxes
+
+
+def _is_accepted_easyocr_line(text: str, conf: float) -> bool:
+    """Accept standard lines (conf >= 0.15) plus long Hangul/CJK lines (conf >= 0.08).
+
+    Mixed Hangul+Hanja lines (common in Korean Manhwa system windows, e.g. 궁극기(窮極技))
+    lower EasyOCR's product-of-char confidence to ~0.09-0.16 even when all Hangul is accurate.
+    """
+    if not text:
+        return False
+    if conf >= 0.15:
+        return True
+    if conf >= 0.08 and len(text) >= 6:
+        counts = analyze_text_script(text)
+        if counts["hangul"] >= 4 or counts["cjk"] >= 4:
+            return True
+    return False
 
 
 def _sort_easyocr_lines(results: List[Any], is_cjk: bool = False) -> str:
@@ -186,7 +280,7 @@ def _sort_easyocr_lines(results: List[Any], is_cjk: bool = False) -> str:
         if len(entry) < 3:
             continue
         quad, text, conf = entry[0], str(entry[1]).strip(), float(entry[2])
-        if not text or conf < 0.15:
+        if not _is_accepted_easyocr_line(text, conf):
             continue
         xs = [pt[0] for pt in quad]
         ys = [pt[1] for pt in quad]
@@ -276,7 +370,7 @@ def _slice_vertical_boxes_for_probe(
 class _ProbeBubble:
     bubble_idx: int
     bubble: BubbleResult
-    crop: Image.Image
+    meta: _CropMeta
     is_dark: bool
     img_grey: Optional[np.ndarray] = None
     h_boxes: List[List[int]] = field(default_factory=list)
@@ -329,7 +423,7 @@ def _score_candidate(
             quad, seg_text, conf = entry[0], str(entry[1]).strip(), float(entry[2])
             area = _quad_area(quad)
             observed_area_sum += area
-            if not seg_text or conf < 0.15:
+            if not _is_accepted_easyocr_line(seg_text, conf):
                 continue
             if not any(ch.isalnum() for ch in seg_text):
                 continue
@@ -338,7 +432,6 @@ def _score_candidate(
 
     joined = " ".join(all_texts).strip()
     denom_area = max(total_detected_area, observed_area_sum, valid_area_sum, 1.0)
-    # Coverage-weighted confidence: boxes the recognizer failed to read count as 0 confidence!
     weighted_conf = (valid_conf_area_sum / denom_area) if valid_area_sum > 0 else 0.0
     counts = analyze_text_script(joined)
     total_alpha = counts["kana"] + counts["cjk"] + counts["hangul"] + counts["english"]
@@ -376,7 +469,6 @@ def _score_candidate(
             ratio = jp / float(total_alpha)
             len_f = min(1.0, (jp + 1.0) / 3.0)
             score = weighted_conf * (0.65 + 0.35 * ratio) * len_f
-            # Hiragana/Katakana is an exclusive Japanese fingerprint vs Chinese
             if counts["kana"] >= 2 and weighted_conf >= 0.25:
                 score += 0.18
             elif counts["kana"] >= 1 and weighted_conf >= 0.32:
@@ -410,7 +502,7 @@ def _score_candidate(
 
 
 class OCRService:
-    """Lazy-initialized OCR engine supporting Japanese (manga-ocr), Korean & English (EasyOCR), and Auto (KO/JA/EN)."""
+    """Lazy-initialized OCR engine supporting Japanese, Korean, Chinese, English, and Auto (KO/JA/ZH/EN)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -439,7 +531,7 @@ class OCRService:
             return self._manga_ocr
 
     def _get_easyocr_detector(self) -> Any:
-        """Load ONE shared CRAFT text detector reused across Korean, English, and Japanese probes."""
+        """Load ONE shared CRAFT text detector reused across Korean, English, Japanese, and Chinese."""
         with self._lock:
             if self._easyocr_detector is None:
                 import easyocr
@@ -489,21 +581,30 @@ class OCRService:
         crop: Image.Image,
         is_dark: bool,
     ) -> Tuple[np.ndarray, List[List[int]], List[Any]]:
-        """Run shared CRAFT detection once on a crop (auto-inverts dark bubbles, retries opposite polarity)."""
+        """Run shared CRAFT detection once on a crop (handles dark & glowing colored white-text bubbles)."""
         from easyocr.utils import reformat_input
 
         detector = self._get_easyocr_detector()
 
-        primary_img = ImageOps.invert(crop) if is_dark else crop
-        enhanced = ImageOps.autocontrast(primary_img, cutoff=1)
-        img, img_grey = reformat_input(np.array(enhanced))
+        if _is_colored_white_text_crop(crop):
+            # Glowing blue/red/purple/green system windows with white text -> crisp black-on-white!
+            primary_img = _extract_white_text_image(crop)
+        elif is_dark:
+            primary_img = ImageOps.autocontrast(ImageOps.invert(crop), cutoff=1)
+        else:
+            primary_img = ImageOps.autocontrast(crop, cutoff=1)
+
+        img, img_grey = reformat_input(np.array(primary_img))
         h_agg, f_agg = detector.detect(img, reformat=False)
         h_boxes, f_boxes = list(h_agg[0]), list(f_agg[0])
 
         if not h_boxes and not f_boxes:
-            alt_img = crop if is_dark else ImageOps.invert(crop)
-            alt_enhanced = ImageOps.autocontrast(alt_img, cutoff=1)
-            alt_arr, alt_grey = reformat_input(np.array(alt_enhanced))
+            alt_img = (
+                ImageOps.autocontrast(crop, cutoff=1)
+                if is_dark
+                else ImageOps.autocontrast(ImageOps.invert(crop), cutoff=1)
+            )
+            alt_arr, alt_grey = reformat_input(np.array(alt_img))
             ah_agg, af_agg = detector.detect(alt_arr, reformat=False)
             if ah_agg[0] or af_agg[0]:
                 img_grey = alt_grey
@@ -542,34 +643,53 @@ class OCRService:
         except Exception as exc:
             LOGGER.warning("manga-ocr unavailable: %s", exc)
             return ""
-        primary = ImageOps.invert(crop) if is_dark else crop
+        if _is_colored_white_text_crop(crop):
+            primary = _extract_white_text_image(crop)
+        else:
+            primary = ImageOps.invert(crop) if is_dark else crop
         raw_text = str(engine(primary) or "").strip()
         if not is_meaningful_text(raw_text) and is_dark:
             raw_text = str(engine(crop) or "").strip()
         return raw_text
 
-    def _run_easyocr_crop(self, crop: Image.Image, lang: str) -> str:
-        """Run shared CRAFT + EasyOCR recognizer on a single crop with polarity fallback."""
+    def _run_easyocr_crop_with_boxes(
+        self,
+        meta: _CropMeta,
+        lang: str,
+        img_w: int,
+        img_h: int,
+    ) -> Tuple[str, List[List[int]]]:
+        """Run shared CRAFT + EasyOCR recognizer on a single crop, returning (raw_text, page_ocr_boxes)."""
+        crop = meta.crop
         is_dark = _is_dark_crop(crop)
         is_cjk = lang in {"ja", "zh"}
         img_grey, h_boxes, f_boxes = self._detect_text_boxes(crop, is_dark=is_dark)
         results = self._recognize_boxes(lang, img_grey, h_boxes, f_boxes)
         raw_text = _sort_easyocr_lines(results, is_cjk=is_cjk)
+        used_h, used_f = h_boxes, f_boxes
 
+        # Fallback retry on opposite polarity / white-text extraction if OCR returned empty
         if not is_meaningful_text(raw_text):
             from easyocr.utils import reformat_input
 
             detector = self._get_easyocr_detector()
-            alt_img = crop if is_dark else ImageOps.invert(crop)
-            alt_enhanced = ImageOps.autocontrast(alt_img, cutoff=1)
-            alt_arr, alt_grey = reformat_input(np.array(alt_enhanced))
-            ah_agg, af_agg = detector.detect(alt_arr, reformat=False)
-            alt_results = self._recognize_boxes(lang, alt_grey, list(ah_agg[0]), list(af_agg[0]))
-            alt_text = _sort_easyocr_lines(alt_results, is_cjk=is_cjk)
-            if is_meaningful_text(alt_text):
-                raw_text = alt_text
+            fallbacks = [
+                ImageOps.autocontrast(crop if is_dark else ImageOps.invert(crop), cutoff=1),
+                _extract_white_text_image(crop),
+            ]
+            for alt_img in fallbacks:
+                alt_arr, alt_grey = reformat_input(np.array(alt_img))
+                ah_agg, af_agg = detector.detect(alt_arr, reformat=False)
+                ah, af = list(ah_agg[0]), list(af_agg[0])
+                alt_results = self._recognize_boxes(lang, alt_grey, ah, af)
+                alt_text = _sort_easyocr_lines(alt_results, is_cjk=is_cjk)
+                if is_meaningful_text(alt_text):
+                    raw_text = alt_text
+                    used_h, used_f = ah, af
+                    break
 
-        return raw_text
+        page_boxes = _boxes_to_page_coords(used_h, used_f, meta, img_w, img_h)
+        return raw_text, page_boxes
 
     def extract_text(self, crop: Image.Image, source_lang: str) -> Tuple[str, str]:
         """Run OCR on a single bubble crop for an explicit language ('ja', 'ko', 'zh', or 'en')."""
@@ -583,12 +703,12 @@ class OCRService:
             return raw_text, raw_text
 
         recog_lang = source_lang if source_lang in {"ko", "zh", "en"} else "en"
-        # Graceful offline fallback: korean_g2 also recognizes ASCII English cleanly
         if recog_lang == "en" and self._get_easyocr_recognizer("en") is None:
             if self._get_easyocr_recognizer("ko") is not None:
                 recog_lang = "ko"
 
-        raw_text = self._run_easyocr_crop(crop, lang=recog_lang)
+        meta = _CropMeta(crop=crop, origin_x=0, origin_y=0, scale=1.0)
+        raw_text, _ = self._run_easyocr_crop_with_boxes(meta, lang=recog_lang, img_w=crop.width, img_h=crop.height)
         normalized = normalize_english_comic_text(raw_text) if source_lang == "en" else raw_text
         return raw_text, normalized
 
@@ -616,19 +736,20 @@ class OCRService:
     def _detect_page_language_ko_ja_zh_en(
         self,
         bubbles: List[BubbleResult],
-        crops: Dict[int, Image.Image],
-    ) -> Tuple[str, str, Dict[int, str]]:
+        crop_metas: Dict[int, _CropMeta],
+        img_w: int,
+        img_h: int,
+    ) -> Tuple[str, str, Dict[int, str], Dict[int, List[List[int]]]]:
         """Auto-detect whether the page is Korean ('ko'), Japanese ('ja'), Chinese ('zh'), or English ('en').
 
         Returns:
-            (detected_lang, ocr_engine_key, cached_raw_texts_by_bubble_idx)
+            (detected_lang, ocr_engine_key, cached_raw_texts, cached_page_boxes)
         """
-        if not crops:
-            return "en", "en", {}
+        if not crop_metas:
+            return "en", "en", {}, {}
 
-        # Select up to 3 representative bubbles (largest interior area & higher confidence)
         ranked_indices = sorted(
-            crops.keys(),
+            crop_metas.keys(),
             key=lambda idx: (
                 (bubbles[idx].bbox[2] - bubbles[idx].bbox[0])
                 * (bubbles[idx].bbox[3] - bubbles[idx].bbox[1])
@@ -638,17 +759,20 @@ class OCRService:
         )[:3]
 
         probes: List[_ProbeBubble] = []
+        cached_boxes: Dict[int, List[List[int]]] = {}
+
         for idx in ranked_indices:
-            crop = crops[idx]
-            is_dark = _is_dark_crop(crop)
-            img_grey, h_boxes, f_boxes = self._detect_text_boxes(crop, is_dark=is_dark)
-            vertical = _is_vertical_bubble_layout(crop.size, h_boxes, f_boxes)
+            meta = crop_metas[idx]
+            is_dark = _is_dark_crop(meta.crop)
+            img_grey, h_boxes, f_boxes = self._detect_text_boxes(meta.crop, is_dark=is_dark)
+            vertical = _is_vertical_bubble_layout(meta.crop.size, h_boxes, f_boxes)
             probe_h = _slice_vertical_boxes_for_probe(h_boxes, img_grey.shape[0]) if vertical else h_boxes
+            cached_boxes[idx] = _boxes_to_page_coords(h_boxes, f_boxes, meta, img_w, img_h)
             probes.append(
                 _ProbeBubble(
                     bubble_idx=idx,
                     bubble=bubbles[idx],
-                    crop=crop,
+                    meta=meta,
                     is_dark=is_dark,
                     img_grey=img_grey,
                     h_boxes=h_boxes,
@@ -665,19 +789,17 @@ class OCRService:
         evals: Dict[str, _CandidateEval] = {}
 
         if is_vertical_page:
-            # Vertical layout: probe Japanese (only short-circuit on exclusive Kana!), plus zh, ko, en
             ja_eval = self._eval_lang_on_probes("ja", probes, use_vertical_slices=True)
             if ja_eval is not None:
                 evals["ja"] = ja_eval
                 if ja_eval.counts["kana"] >= 2 and ja_eval.weighted_conf >= 0.30:
-                    return "ja", "ja", {}
+                    return "ja", "ja", {}, cached_boxes
 
             for lang, sliced in (("zh", True), ("ko", False), ("en", False)):
                 ev = self._eval_lang_on_probes(lang, probes, use_vertical_slices=sliced)
                 if ev is not None:
                     evals[lang] = ev
         else:
-            # Horizontal layout: probe 'ko' first (handles Hangul + ASCII English in a single fast pass)
             ko_eval = self._eval_lang_on_probes("ko", probes, use_vertical_slices=False)
             if ko_eval is not None:
                 evals["ko"] = ko_eval
@@ -685,23 +807,20 @@ class OCRService:
                     ko_eval.counts["hangul"] + ko_eval.counts["english"] + ko_eval.counts["kana"] + ko_eval.counts["cjk"],
                     1,
                 )
-                # Fast short-circuit #1: unmistakable Korean Hangul
                 if (
                     ko_eval.counts["hangul"] >= 3
                     or (ko_eval.counts["hangul"] >= 2 and ko_eval.counts["hangul"] / ko_alpha >= 0.40)
-                ) and ko_eval.weighted_conf >= 0.62:
-                    return "ko", "ko", ko_eval.per_bubble_text
+                ) and ko_eval.weighted_conf >= 0.55:
+                    return "ko", "ko", ko_eval.per_bubble_text, cached_boxes
 
-                # Fast short-circuit #2: clean pure English spotted via ko's English alphabet
                 if ko_eval.pure_english_signal:
                     en_eval = self._eval_lang_on_probes("en", probes, use_vertical_slices=False)
                     if en_eval is not None and en_eval.score >= 0.45:
-                        return "en", "en", en_eval.per_bubble_text
+                        return "en", "en", en_eval.per_bubble_text, cached_boxes
                     if en_eval is None:
-                        return "en", "ko", ko_eval.per_bubble_text
+                        return "en", "ko", ko_eval.per_bubble_text, cached_boxes
                     evals["en"] = en_eval
 
-            # Otherwise compare 'en', 'zh', and 'ja' on the exact same CRAFT boxes
             for lang in ("en", "zh", "ja"):
                 if lang in evals:
                     continue
@@ -710,34 +829,41 @@ class OCRService:
                     evals[lang] = ev
 
         best_eval = max(evals.values(), key=lambda e: e.score) if evals else None
+        ko_ev = evals.get("ko")
+        has_real_hangul = bool(ko_ev and ko_ev.counts["hangul"] >= 2 and ko_ev.score >= 0.18)
 
-        # Manga-OCR check for vertical Japanese pages or when EasyOCR recognizers scored low
-        if is_vertical_page or not any_boxes or (best_eval is None or best_eval.score < 0.48):
+        # Strict guard on manga-ocr fallback: ONLY trigger for vertical manga, zero CRAFT boxes,
+        # or completely failed EasyOCR (< 0.18) when no real Korean Hangul was recognized!
+        # Prevents manga-ocr from hallucinating Japanese on glowing Korean Manhwa system windows!
+        allow_manga_fallback = (
+            (is_vertical_page and not has_real_hangul)
+            or not any_boxes
+            or ((best_eval is None or best_eval.score < 0.18) and not has_real_hangul)
+        )
+        if allow_manga_fallback:
             manga_texts: Dict[int, str] = {}
             combined_manga = []
             for p in probes:
-                txt = self._run_manga_ocr_crop(p.crop, is_dark=p.is_dark)
+                txt = self._run_manga_ocr_crop(p.meta.crop, is_dark=p.is_dark)
                 manga_texts[p.bubble_idx] = txt
                 if txt:
                     combined_manga.append(txt)
             joined_manga = " ".join(combined_manga).strip()
             m_counts = analyze_text_script(joined_manga)
             non_ja_best = max((e.score for k, e in evals.items() if k != "ja"), default=0.0)
-            if (m_counts["kana"] >= 1 or (is_vertical_page and m_counts["cjk"] >= 2)) and non_ja_best < 0.48:
-                return "ja", "ja", manga_texts
+            if (m_counts["kana"] >= 1 or (is_vertical_page and m_counts["cjk"] >= 2)) and non_ja_best < 0.40:
+                return "ja", "ja", manga_texts, cached_boxes
 
-        # Offline fallback if korean_g2 read clean English while english_g2 wasn't cached
-        ko_ev = evals.get("ko")
         if (best_eval is None or best_eval.score < 0.30) and ko_ev is not None and ko_ev.pure_english_signal:
-            return "en", "ko", ko_ev.per_bubble_text
+            return "en", "ko", ko_ev.per_bubble_text, cached_boxes
 
         if best_eval is not None and best_eval.score > 0.0:
             if best_eval.lang == "ja":
-                return "ja", "ja", {}
-            return best_eval.lang, best_eval.lang, best_eval.per_bubble_text
+                return "ja", "ja", {}, cached_boxes
+            return best_eval.lang, best_eval.lang, best_eval.per_bubble_text, cached_boxes
 
         fallback_engine = "en" if self._get_easyocr_recognizer("en") is not None else "ko"
-        return "en", fallback_engine, {}
+        return "en", fallback_engine, {}, cached_boxes
 
     def process_bubbles(
         self,
@@ -745,20 +871,41 @@ class OCRService:
         bubbles: List[BubbleResult],
         source_lang: str = "auto",
     ) -> Tuple[float, Optional[str]]:
-        """Populate ocr_text, normalized_text, and skipped flags in-place.
+        """Populate ocr_text, normalized_text, ocr_boxes, and skipped flags in-place.
 
         Returns:
             (ocr_ms, detected_source_lang) where detected_source_lang is 'ko', 'ja', 'zh', or 'en'.
         """
         t0 = time.perf_counter()
         rgb = image.convert("RGB")
+        img_w, img_h = rgb.size
 
         if source_lang != "auto":
             for bubble in bubbles:
-                crop = _prepare_bubble_crop(rgb, bubble.bbox)
-                raw_text, normalized = self.extract_text(crop, source_lang=source_lang)
+                meta = _prepare_bubble_crop_with_meta(rgb, bubble.bbox)
+                if not has_interior_text_strokes(meta.crop):
+                    bubble.ocr_text = ""
+                    bubble.normalized_text = ""
+                    bubble.ocr_boxes = []
+                    bubble.skipped = True
+                    bubble.skip_reason = "empty_or_non_alphanumeric_ocr"
+                    continue
+
+                if source_lang == "ja":
+                    raw_text = self._run_manga_ocr_crop(meta.crop, is_dark=_is_dark_crop(meta.crop))
+                    normalized = raw_text
+                    page_boxes: List[List[int]] = []
+                else:
+                    recog_lang = source_lang if source_lang in {"ko", "zh", "en"} else "en"
+                    if recog_lang == "en" and self._get_easyocr_recognizer("en") is None:
+                        if self._get_easyocr_recognizer("ko") is not None:
+                            recog_lang = "ko"
+                    raw_text, page_boxes = self._run_easyocr_crop_with_boxes(meta, recog_lang, img_w, img_h)
+                    normalized = normalize_english_comic_text(raw_text) if source_lang == "en" else raw_text
+
                 bubble.ocr_text = raw_text
                 bubble.normalized_text = normalized
+                bubble.ocr_boxes = page_boxes
 
                 if not is_meaningful_text(normalized):
                     bubble.skipped = True
@@ -770,34 +917,40 @@ class OCRService:
             return round((time.perf_counter() - t0) * 1000.0, 2), source_lang
 
         # Auto-detect mode (strictly decides Korean vs Japanese vs Chinese vs English)
-        crops: Dict[int, Image.Image] = {}
+        crop_metas: Dict[int, _CropMeta] = {}
         for idx, bubble in enumerate(bubbles):
-            crop = _prepare_bubble_crop(rgb, bubble.bbox)
-            if has_interior_text_strokes(crop):
-                crops[idx] = crop
+            meta = _prepare_bubble_crop_with_meta(rgb, bubble.bbox)
+            if has_interior_text_strokes(meta.crop):
+                crop_metas[idx] = meta
             else:
                 bubble.ocr_text = ""
                 bubble.normalized_text = ""
+                bubble.ocr_boxes = []
                 bubble.skipped = True
                 bubble.skip_reason = "empty_or_non_alphanumeric_ocr"
 
-        if not crops:
+        if not crop_metas:
             return round((time.perf_counter() - t0) * 1000.0, 2), None
 
-        detected_lang, engine_key, cached_texts = self._detect_page_language_ko_ja_zh_en(bubbles, crops)
+        detected_lang, engine_key, cached_texts, cached_boxes = self._detect_page_language_ko_ja_zh_en(
+            bubbles, crop_metas, img_w, img_h
+        )
 
-        for idx, crop in crops.items():
+        for idx, meta in crop_metas.items():
             bubble = bubbles[idx]
             if idx in cached_texts and is_meaningful_text(cached_texts[idx]):
                 raw_text = cached_texts[idx]
+                page_boxes = cached_boxes.get(idx, [])
             elif engine_key == "ja":
-                raw_text = self._run_manga_ocr_crop(crop, is_dark=_is_dark_crop(crop))
+                raw_text = self._run_manga_ocr_crop(meta.crop, is_dark=_is_dark_crop(meta.crop))
+                page_boxes = cached_boxes.get(idx, [])
             else:
-                raw_text = self._run_easyocr_crop(crop, lang=engine_key)
+                raw_text, page_boxes = self._run_easyocr_crop_with_boxes(meta, engine_key, img_w, img_h)
 
             normalized = normalize_english_comic_text(raw_text) if detected_lang == "en" else raw_text
             bubble.ocr_text = raw_text
             bubble.normalized_text = normalized
+            bubble.ocr_boxes = page_boxes
 
             if not is_meaningful_text(normalized):
                 bubble.skipped = True
