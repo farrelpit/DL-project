@@ -8,6 +8,7 @@ interface BubbleInspectorProps {
   isDirty: boolean;
   isRerendering: boolean;
   lastRerenderMs: number | null;
+  showDebugMetrics?: boolean;
   onUpdateBubble: (id: number, patch: Partial<BubbleResult>) => void;
   onApplyRerender: () => void;
 }
@@ -18,6 +19,7 @@ export const BubbleInspector: React.FC<BubbleInspectorProps> = ({
   isDirty,
   isRerendering,
   lastRerenderMs,
+  showDebugMetrics = false,
   onUpdateBubble,
   onApplyRerender,
 }) => {
@@ -94,9 +96,18 @@ export const BubbleInspector: React.FC<BubbleInspectorProps> = ({
                       <span className="inline-flex h-6 min-w-[28px] items-center justify-center rounded-md bg-indigo-500/20 px-1.5 font-mono text-xs font-bold text-indigo-300">
                         #{b.id}
                       </span>
-                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-emerald-300">
-                        conf {b.confidence.toFixed(2)}
-                      </span>
+                      {showDebugMetrics && (
+                        <>
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-emerald-300">
+                            Det {(b.confidence * 100).toFixed(0)}%
+                          </span>
+                          {b.ocr_confidence !== undefined && b.ocr_confidence !== null && (
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
+                              OCR {(b.ocr_confidence * 100).toFixed(0)}%
+                            </span>
+                          )}
+                        </>
+                      )}
                       <span
                         className="inline-flex items-center gap-1 rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300"
                         title={`RGB(${b.bg_color.join(", ")})`}

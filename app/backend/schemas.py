@@ -35,6 +35,10 @@ class BubbleResult(BaseModel):
     id: int = Field(..., description="1-indexed reading order ID")
     bbox: List[int] = Field(..., min_length=4, max_length=4, description="[x1, y1, x2, y2]")
     confidence: float
+    ocr_confidence: Optional[float] = Field(
+        default=None,
+        description="Area-weighted OCR confidence (0..1) when available from EasyOCR",
+    )
     ocr_text: str = ""
     normalized_text: str = ""
     translated_text: str = ""
@@ -73,6 +77,10 @@ class TelemetryData(BaseModel):
     translator_engine: str
     cache_hits: int = 0
     detected_source_lang: Optional[str] = None
+    avg_detect_conf: Optional[float] = None
+    min_detect_conf: Optional[float] = None
+    avg_ocr_conf: Optional[float] = None
+    min_ocr_conf: Optional[float] = None
 
 
 class TranslateResponse(BaseModel):

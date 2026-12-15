@@ -37,6 +37,7 @@ const DEFAULT_CONFIG: TranslationConfig = {
   confThreshold: 0.3,
   filterEdgeBanners: true,
   translatorEngine: "google",
+  showDebugMetrics: false,
 };
 
 export default function App() {
@@ -61,6 +62,8 @@ export default function App() {
     filtered_edge: number;
     model_used: string;
     device: string;
+    avg_detect_conf?: number | null;
+    min_detect_conf?: number | null;
   } | null>(null);
 
   const [isBusy, setIsBusy] = useState(false);
@@ -227,6 +230,7 @@ export default function App() {
       setTranslatedB64(null);
       setInpaintedB64(null);
       setTelemetry(null);
+      const detConfs = res.bubbles.map((b) => b.confidence);
       setDetectOnlyMeta({
         detect_ms: res.detect_ms,
         bubbles: res.bubbles.length,
@@ -234,6 +238,8 @@ export default function App() {
         filtered_edge: res.bubbles_filtered_edge,
         model_used: res.model_used,
         device: res.device,
+        avg_detect_conf: detConfs.length ? detConfs.reduce((a, b) => a + b, 0) / detConfs.length : null,
+        min_detect_conf: detConfs.length ? Math.min(...detConfs) : null,
       });
       setIsDirty(false);
       setViewMode("debug");
@@ -439,7 +445,9 @@ export default function App() {
               isBusy={isBusy}
             />
 
-            <TelemetryBar telemetry={telemetry} detectOnlyMeta={detectOnlyMeta} />
+            {config.showDebugMetrics && (
+              <TelemetryBar telemetry={telemetry} detectOnlyMeta={detectOnlyMeta} />
+            )}
 
             <BubbleInspector
               bubbles={bubbles}
@@ -447,6 +455,7 @@ export default function App() {
               isDirty={isDirty}
               isRerendering={isRerendering}
               lastRerenderMs={lastRerenderMs}
+              showDebugMetrics={config.showDebugMetrics}
               onUpdateBubble={handleUpdateBubble}
               onApplyRerender={handleApplyRerender}
             />

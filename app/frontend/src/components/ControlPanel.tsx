@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Bug,
   Cpu,
   Globe,
   Languages,
@@ -272,6 +273,33 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
             })}
           </div>
         </div>
+      </section>
+
+      <div className="h-px bg-slate-800/80" />
+
+      {/* Debug Section */}
+      <section className="space-y-2.5">
+        <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <Bug className="h-3.5 w-3.5 text-amber-400" />
+          Debug
+        </div>
+
+        <label className="flex items-start justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-2.5 cursor-pointer hover:border-slate-700 transition-colors">
+          <div className="space-y-0.5">
+            <div className="text-xs font-medium text-slate-200">
+              Show Timing &amp; Confidence
+            </div>
+            <p className="text-[11px] leading-snug text-slate-400">
+              Tampilkan waktu per tahap (Detect, OCR, Translate, Inpaint, Render) &amp; skor confidence.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            checked={config.showDebugMetrics}
+            onChange={(e) => onConfigChange({ showDebugMetrics: e.target.checked })}
+            className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 accent-amber-400"
+          />
+        </label>
       </section>
 
       {/* Action Buttons */}

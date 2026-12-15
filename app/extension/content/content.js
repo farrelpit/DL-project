@@ -2,8 +2,13 @@
 (function () {
   "use strict";
 
-  if (window.__CBT_CONTENT_LOADED__) return;
-  window.__CBT_CONTENT_LOADED__ = true;
+  const INSTANCE_ID = `${chrome?.runtime?.id || "ext"}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  if (window.__CBT_CONTENT_LOADED__ && document.getElementById("cbt-floating-host")) {
+    return;
+  }
+  window.__CBT_CONTENT_LOADED__ = INSTANCE_ID;
+  // Clean up any stale floating host left behind by a previously reloaded extension instance
+  document.querySelectorAll("#cbt-floating-host").forEach((node) => node.remove());
 
   const {
     STORAGE_KEY_SETTINGS,
@@ -33,7 +38,20 @@
   let positionRaf = null;
   let autoScanTimer = null;
   let autoQueueRunning = false;
+  let lastMetricsSnapshot = null; // { telemetry, bubbles }
+  let metricsHudExpanded = false; // Collapsed by default; click the yellow/green/blue metrics chip to toggle
+  let pinnedPos = null; // { left, top } when user drags floating bar manually
   const autoQueue = [];
+
+  try {
+    const savedPos = sessionStorage.getItem("cbt_toolbar_pos");
+    if (savedPos) {
+      const parsed = JSON.parse(savedPos);
+      if (parsed && Number.isFinite(parsed.left) && Number.isFinite(parsed.top)) {
+        pinnedPos = { left: parsed.left, top: parsed.top };
+      }
+    }
+  } catch {}
 
   // Load bundled Google Sans & Fira Code fonts cleanly (respecting strict page CSP if present)
   try {
@@ -76,6 +94,49 @@
     }
     .cbt-root.visible {
       display: flex;
+    }
+    .cbt-root.dragging {
+      transition: none !important;
+      user-select: none;
+    }
+    .cbt-bar-row {
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .cbt-bar-row img,
+    .cbt-bar-row svg {
+      -webkit-user-drag: none;
+      user-select: none;
+      pointer-events: none;
+    }
+    .cbt-root.dragging .cbt-bar-row,
+    .cbt-root.dragging .cbt-bar-row * {
+      cursor: grabbing !important;
+    }
+    .cbt-root .cbt-metrics-hud,
+    .cbt-root .cbt-drawer,
+    .cbt-root .cbt-toast {
+      position: absolute;
+      top: calc(100% + 8px);
+      left: 0;
+      z-index: 2;
+    }
+    .cbt-root .cbt-toast {
+      z-index: 4;
+    }
+    .cbt-root.flip-up .cbt-metrics-hud,
+    .cbt-root.flip-up .cbt-drawer,
+    .cbt-root.flip-up .cbt-toast {
+      top: auto;
+      bottom: calc(100% + 8px);
+    }
+    .cbt-root.flip-left .cbt-metrics-hud,
+    .cbt-root.flip-left .cbt-drawer,
+    .cbt-root.flip-left .cbt-toast {
+      left: auto;
+      right: 0;
     }
 
     .cbt-bar-row {
@@ -628,6 +689,192 @@
       touch-action: manipulation;
     }
 
+    /* Optional Debug Timing & Confidence HUD */
+    .cbt-metrics-hud {
+      display: none;
+      width: min(332px, calc(100vw - 16px));
+      padding: 9px 11px;
+      border-radius: 16px;
+      background: rgba(20, 21, 26, 0.86);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      backdrop-filter: blur(24px) saturate(160%);
+      -webkit-backdrop-filter: blur(24px) saturate(160%);
+      pointer-events: auto;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .cbt-metrics-hud.show {
+      display: flex;
+    }
+    .cbt-hud-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: #b7bcc6;
+    }
+    .cbt-hud-title {
+      font-weight: 600;
+      color: #eceef2;
+      letter-spacing: 0.02em;
+    }
+    .cbt-hud-badge {
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: rgba(251, 191, 36, 0.16);
+      color: #fde68a;
+      font-family: "ComicDL Mono", ui-monospace, monospace;
+      font-size: 9.5px;
+      font-weight: 600;
+    }
+    .cbt-hud-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+    }
+    .cbt-hud-cell {
+      padding: 4px 6px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .cbt-hud-cell.slow {
+      border-color: rgba(251, 191, 36, 0.42);
+      background: rgba(251, 191, 36, 0.10);
+    }
+    .cbt-hud-cell.total {
+      border-color: rgba(167, 243, 208, 0.35);
+      background: rgba(167, 243, 208, 0.09);
+    }
+    .cbt-hud-k {
+      font-size: 9px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #8e94a0;
+      display: flex;
+      justify-content: space-between;
+      gap: 4px;
+    }
+    .cbt-hud-v {
+      font-family: "ComicDL Mono", ui-monospace, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      color: #eceef2;
+    }
+    .cbt-hud-bar {
+      display: flex;
+      height: 4px;
+      width: 100%;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(255, 255, 255, 0.08);
+    }
+    .cbt-hud-conf {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px;
+      font-family: "ComicDL Mono", ui-monospace, monospace;
+      font-size: 10px;
+      color: #b7bcc6;
+    }
+    .cbt-hud-conf strong {
+      color: #a7f3d0;
+      font-weight: 600;
+    }
+
+    /* Compact inline speed & confidence chip inside the floating pill */
+    .cbt-bar-metrics {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: rgba(167, 243, 208, 0.11);
+      border: 1px solid rgba(167, 243, 208, 0.24);
+      font-family: "ComicDL Mono", ui-monospace, monospace;
+      font-size: 10.5px;
+      font-weight: 500;
+      color: #dce7ff;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .cbt-bar-metrics.show {
+      display: inline-flex;
+    }
+    .cbt-bar-metrics:hover {
+      background: rgba(167, 243, 208, 0.18);
+      border-color: rgba(167, 243, 208, 0.40);
+    }
+    .cbt-bar-metrics.expanded {
+      background: rgba(251, 191, 36, 0.16);
+      border-color: rgba(251, 191, 36, 0.48);
+    }
+    .cbt-bar-metrics .bm-time {
+      color: #fde68a;
+      font-weight: 600;
+    }
+    .cbt-bar-metrics .bm-det {
+      color: #a7f3d0;
+    }
+    .cbt-bar-metrics .bm-ocr {
+      color: #7dd3fc;
+    }
+    .cbt-bar-metrics .bm-sep {
+      color: rgba(255, 255, 255, 0.25);
+    }
+
+    /* Debug Checklist in Drawer Settings */
+    .cbt-check-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .cbt-check-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 7px 9px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      cursor: pointer;
+    }
+    .cbt-check-row:hover {
+      background: rgba(255, 255, 255, 0.07);
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+    .cbt-check-row input[type="checkbox"] {
+      margin-top: 2px;
+      width: 14px;
+      height: 14px;
+      accent-color: #dce7ff;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .cbt-check-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .cbt-check-copy span {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: #eceef2;
+    }
+    .cbt-check-copy small {
+      font-size: 10px;
+      color: #8e94a0;
+      line-height: 1.3;
+    }
+
     @media (max-width: 480px) {
       .cbt-bar-row { gap: 6px; }
       .cbt-brand-btn { width: 34px; height: 34px; padding: 5px; }
@@ -651,6 +898,7 @@
     power: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>`,
     shield: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
     box: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>`,
+    metrics: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>`,
   };
 
   const styleEl = document.createElement("style");
@@ -660,9 +908,9 @@
   const rootEl = document.createElement("div");
   rootEl.className = "cbt-root";
   rootEl.innerHTML = `
-    <div class="cbt-bar-row">
-      <button class="cbt-brand-btn cbt-has-tip" data-tip="Toggle floating toolbar" title="Toggle toolbar">
-        <img src="${chrome.runtime.getURL("icons/logo.png")}" alt="Comic DL" />
+    <div class="cbt-bar-row" id="cbt-bar-row">
+      <button class="cbt-brand-btn cbt-has-tip" data-tip="Click to collapse • Drag bar anywhere to move (double-click to reset)" title="Click to collapse or drag bar anywhere">
+        <img src="${chrome.runtime.getURL("icons/logo.png")}" alt="Comic DL" draggable="false" />
       </button>
       <div class="cbt-pill" id="cbt-pill">
         <button class="cbt-icon-btn primary cbt-has-tip" id="btn-translate" data-tip="Translate active comic panel">${SVG.translate}</button>
@@ -670,12 +918,14 @@
         <button class="cbt-icon-btn cbt-has-tip" id="btn-download" data-tip="Download translated image">${SVG.download}</button>
         <button class="cbt-icon-btn cbt-has-tip" id="btn-view" data-tip="Cycle view: Translated / Original / Debug / Inpainted">${SVG.image}</button>
         <div class="cbt-divider"></div>
+        <button class="cbt-bar-metrics cbt-has-tip" id="cbt-bar-metrics" data-tip="Click to open/close detailed stage timings"></button>
         <button class="cbt-badge-btn cbt-has-tip" id="btn-settings" data-tip="Open settings &amp; bubble inspector">
           <span class="cbt-badge-top" id="badge-top">--</span>
           <span class="cbt-badge-sub" id="badge-sub">CFG</span>
         </button>
       </div>
     </div>
+    <div class="cbt-metrics-hud" id="cbt-metrics-hud"></div>
     <div class="cbt-toast" id="cbt-toast"></div>
     <div class="cbt-tooltip" id="cbt-tooltip"></div>
     <div class="cbt-drawer" id="cbt-drawer">
@@ -702,11 +952,13 @@
   shadow.appendChild(rootEl);
 
   function mountShadowHost() {
+    if (!isContextValid()) return;
     if (!shadowHost.isConnected && document.documentElement) {
       document.documentElement.appendChild(shadowHost);
     }
   }
 
+  const barRowEl = shadow.getElementById("cbt-bar-row");
   const brandBtn = shadow.querySelector(".cbt-brand-btn");
   const pillEl = shadow.getElementById("cbt-pill");
   const btnTranslate = shadow.getElementById("btn-translate");
@@ -716,6 +968,8 @@
   const btnSettings = shadow.getElementById("btn-settings");
   const badgeTop = shadow.getElementById("badge-top");
   const badgeSub = shadow.getElementById("badge-sub");
+  const barMetricsEl = shadow.getElementById("cbt-bar-metrics");
+  const metricsHudEl = shadow.getElementById("cbt-metrics-hud");
   const toastEl = shadow.getElementById("cbt-toast");
   const tooltipEl = shadow.getElementById("cbt-tooltip");
   const drawerEl = shadow.getElementById("cbt-drawer");
@@ -768,12 +1022,56 @@
     }, 3200);
   }
 
+  let autoHeartbeatId = null;
+  let contextDeadNotified = false;
+
+  function isContextValid() {
+    try {
+      return Boolean(chrome?.runtime?.id);
+    } catch {
+      return false;
+    }
+  }
+
+  function handleContextInvalidated() {
+    autoQueue.length = 0;
+    if (autoHeartbeatId) {
+      clearInterval(autoHeartbeatId);
+      autoHeartbeatId = null;
+    }
+    try {
+      mutationObserver?.disconnect();
+      intersectionObserver?.disconnect();
+    } catch {}
+    // If a newly reloaded instance already took over, quietly retire this orphaned bar
+    const currentHost = document.getElementById("cbt-floating-host");
+    if (currentHost && currentHost !== shadowHost) {
+      shadowHost.remove();
+      return;
+    }
+    if (!contextDeadNotified) {
+      contextDeadNotified = true;
+      showToast("Extension reloaded — press F5 to refresh this page.", true);
+    }
+  }
+
   function sendBg(type, payload) {
     return new Promise((resolve, reject) => {
+      if (!isContextValid()) {
+        handleContextInvalidated();
+        reject(new Error("Extension reloaded — press F5 to refresh this page."));
+        return;
+      }
       try {
         chrome.runtime.sendMessage({ type, payload, apiBaseUrl: settings.apiBaseUrl }, (res) => {
           if (chrome.runtime.lastError) {
-            reject(new Error(chrome.runtime.lastError.message));
+            const msg = chrome.runtime.lastError.message || "Extension communication error.";
+            if (/context invalidated/i.test(msg)) {
+              handleContextInvalidated();
+              reject(new Error("Extension reloaded — press F5 to refresh this page."));
+              return;
+            }
+            reject(new Error(msg));
             return;
           }
           if (!res || !res.ok) {
@@ -783,6 +1081,11 @@
           resolve(res.data);
         });
       } catch (err) {
+        if (/context invalidated/i.test(String(err))) {
+          handleContextInvalidated();
+          reject(new Error("Extension reloaded — press F5 to refresh this page."));
+          return;
+        }
         reject(err);
       }
     });
@@ -790,7 +1093,19 @@
 
   async function saveSettings(patch) {
     settings = mergeSettings(Object.assign({}, settings, patch));
-    await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: settings });
+    if (!isContextValid()) {
+      handleContextInvalidated();
+      return;
+    }
+    try {
+      await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: settings });
+    } catch (err) {
+      if (/context invalidated/i.test(String(err))) {
+        handleContextInvalidated();
+        return;
+      }
+      throw err;
+    }
     renderToolbarState();
     if (settingsPopoverOpen) renderDrawerBody();
   }
@@ -925,21 +1240,79 @@
     return visibleArea - Math.max(0, r.top) * 50;
   }
 
+  function updateFlipDirection(left, top) {
+    const barRect = barRowEl?.getBoundingClientRect();
+    const barH = barRect?.height || 42;
+    rootEl.classList.toggle("flip-up", top + barH > window.innerHeight * 0.56);
+    rootEl.classList.toggle("flip-left", left + 356 > window.innerWidth - 8);
+  }
+
+  function clampPinnedPos(pos) {
+    // Measure ONLY the compact bar row so the user can drag it anywhere — including bottom/right edges!
+    const rect = barRowEl?.getBoundingClientRect() || rootEl.getBoundingClientRect();
+    const w = Math.max(44, Math.min(rect.width || 280, window.innerWidth - 16));
+    const h = Math.max(38, Math.min(rect.height || 44, window.innerHeight - 16));
+    return {
+      left: Math.round(Math.max(6, Math.min(window.innerWidth - w - 6, pos.left))),
+      top: Math.round(Math.max(6, Math.min(window.innerHeight - h - 6, pos.top))),
+    };
+  }
+
+  function applyPinnedPosition() {
+    if (!pinnedPos) return false;
+    mountShadowHost();
+    rootEl.classList.add("visible");
+    const clamped = clampPinnedPos(pinnedPos);
+    pinnedPos = clamped;
+    rootEl.style.left = `${clamped.left}px`;
+    rootEl.style.top = `${clamped.top}px`;
+    updateFlipDirection(clamped.left, clamped.top);
+    renderToolbarState();
+    return true;
+  }
+
+  function dockToolbarFallback() {
+    if (pinnedPos) {
+      applyPinnedPosition();
+      return;
+    }
+    mountShadowHost();
+    rootEl.style.left = "12px";
+    rootEl.style.top = "12px";
+    updateFlipDirection(12, 12);
+    rootEl.classList.add("visible");
+    renderToolbarState();
+  }
+
   function pickActivePanel() {
+    if (!isContextValid()) {
+      handleContextInvalidated();
+      return;
+    }
+    mountShadowHost();
     if (!isHostEnabled(settings, HOST_NAME) || !settings.showFloatingToolbar) {
       rootEl.classList.remove("visible");
       return;
     }
 
-    if (settingsPopoverOpen && activePanel && activePanel.isConnected) {
-      positionToolbarOver(activePanel);
+    if (settingsPopoverOpen) {
+      if (activePanel && activePanel.isConnected && getPanelScoreInViewport(activePanel) > 0) {
+        positionToolbarOver(activePanel);
+      } else {
+        dockToolbarFallback();
+      }
       return;
     }
 
-    if (hoveredPanel && hoveredPanel.isConnected && isCandidatePanel(hoveredPanel)) {
-      activePanel = hoveredPanel;
-      positionToolbarOver(activePanel);
-      return;
+    // Only keep hoveredPanel while it is actually visible in the viewport;
+    // otherwise clear it so scrolling past a previously hovered panel never hides the bar.
+    if (hoveredPanel) {
+      if (hoveredPanel.isConnected && getPanelScoreInViewport(hoveredPanel) > 0) {
+        activePanel = hoveredPanel;
+        positionToolbarOver(activePanel);
+        return;
+      }
+      hoveredPanel = null;
     }
 
     let best = null;
@@ -958,26 +1331,56 @@
       }
     }
 
-    activePanel = best;
-    if (activePanel) {
+    if (best) {
+      activePanel = best;
       positionToolbarOver(activePanel);
+    } else if (PANEL_LIST.size > 0 || autoQueueRunning) {
+      // Keep the floating bar docked visibly during brief gaps/scroll transitions on comic pages
+      if (!activePanel || !activePanel.isConnected) {
+        activePanel = Array.from(PANEL_LIST).find((el) => el.isConnected) || null;
+      }
+      dockToolbarFallback();
     } else {
+      activePanel = null;
       rootEl.classList.remove("visible");
     }
   }
 
   function positionToolbarOver(el) {
+    if (pinnedPos) {
+      applyPinnedPosition();
+      return;
+    }
     mountShadowHost();
     const r = el.getBoundingClientRect();
     if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) {
-      rootEl.classList.remove("visible");
+      if (PANEL_LIST.size > 0 || settingsPopoverOpen || autoQueueRunning) {
+        dockToolbarFallback();
+      } else {
+        rootEl.classList.remove("visible");
+      }
       return;
     }
-    const neededW = settingsPopoverOpen ? Math.min(352, window.innerWidth - 16) : 250;
+    const st = PANEL_STATE.get(el);
+    const hasHud = Boolean(
+      settings.showDebugMetrics &&
+        metricsHudExpanded &&
+        !toolbarCollapsed &&
+        !settingsPopoverOpen &&
+        (st?.telemetry || lastMetricsSnapshot?.telemetry)
+    );
+    const neededW = settingsPopoverOpen
+      ? Math.min(352, window.innerWidth - 16)
+      : settings.showDebugMetrics
+        ? Math.min(390, window.innerWidth - 16)
+        : 250;
+    const neededH = settingsPopoverOpen ? 360 : hasHud ? 215 : 56;
     const left = Math.max(8, Math.min(window.innerWidth - neededW - 8, r.left + 10));
-    const top = Math.max(8, Math.min(window.innerHeight - 52, r.bottom - 48, r.top + 10));
+    const preferredTop = Math.max(8, r.top + 10);
+    const top = Math.max(8, Math.min(window.innerHeight - neededH, r.bottom - 48, preferredTop));
     rootEl.style.left = `${Math.round(left)}px`;
     rootEl.style.top = `${Math.round(top)}px`;
+    updateFlipDirection(left, top);
     rootEl.classList.add("visible");
     renderToolbarState();
   }
@@ -1096,14 +1499,19 @@
       if (detectOnly) {
         st.debugB64 = res.debug_image_b64;
         st.bubbles = res.bubbles || [];
+        const detConfs = st.bubbles.map((b) => Number(b.confidence)).filter((n) => Number.isFinite(n));
         st.telemetry = {
           detect_ms: res.detect_ms,
           total_ms: res.detect_ms,
           bubbles_detected: st.bubbles.length,
           model_used: res.model_used,
           device: res.device,
+          avg_detect_conf: detConfs.length ? detConfs.reduce((a, b) => a + b, 0) / detConfs.length : null,
+          min_detect_conf: detConfs.length ? Math.min(...detConfs) : null,
+          detect_only: true,
         };
         st.status = "done";
+        lastMetricsSnapshot = { telemetry: st.telemetry, bubbles: st.bubbles };
         applyPanelDisplay(el, "debug");
         showToast(`Detect only: ${st.bubbles.length} bubble (${res.detect_ms.toFixed(0)} ms)`);
       } else {
@@ -1113,6 +1521,7 @@
         st.bubbles = res.bubbles || [];
         st.telemetry = res.telemetry;
         st.status = "done";
+        lastMetricsSnapshot = { telemetry: st.telemetry, bubbles: st.bubbles };
 
         const desiredView = settings.viewMode || "translated";
         applyPanelDisplay(el, desiredView);
@@ -1133,6 +1542,7 @@
     } finally {
       el.removeAttribute("data-cbt-translating");
       renderToolbarState();
+      schedulePositionUpdate();
       if (settingsPopoverOpen && activeDrawerTab === "bubbles") {
         renderDrawerBody();
       }
@@ -1252,7 +1662,177 @@
       .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
   }
 
+  function fmtStageMs(ms) {
+    const val = Number(ms || 0);
+    return val >= 1000 ? `${(val / 1000).toFixed(2)}s` : `${Math.round(val)}ms`;
+  }
+
+  function buildMetricsMarkup(tel, bubbles, isLastFallback = false) {
+    if (!tel) return "";
+    const isDetectOnly = Boolean(tel.detect_only || tel.ocr_ms === undefined);
+    const stages = isDetectOnly
+      ? [{ label: "Detect", ms: Number(tel.detect_ms || 0), color: "#34d399" }]
+      : [
+          { label: "Detect", ms: Number(tel.detect_ms || 0), color: "#34d399" },
+          { label: "OCR", ms: Number(tel.ocr_ms || 0), color: "#38bdf8" },
+          { label: "Translate", ms: Number(tel.translate_ms || 0), color: "#a78bfa" },
+          { label: "Inpaint", ms: Number(tel.inpaint_ms || 0), color: "#fbbf24" },
+          { label: "Render", ms: Number(tel.render_ms || 0), color: "#f472b6" },
+        ];
+    const stageSum = Math.max(1, stages.reduce((acc, s) => acc + s.ms, 0));
+    let slowest = stages[0];
+    for (const s of stages) {
+      if (s.ms > slowest.ms) slowest = s;
+    }
+    const slowestPct = Math.round((slowest.ms / stageSum) * 100);
+
+    const detConfs = (bubbles || []).map((b) => Number(b.confidence)).filter((n) => Number.isFinite(n));
+    const ocrConfs = (bubbles || [])
+      .map((b) => (b.ocr_confidence !== null && b.ocr_confidence !== undefined ? Number(b.ocr_confidence) : NaN))
+      .filter((n) => Number.isFinite(n));
+
+    const avgDet =
+      tel.avg_detect_conf !== undefined && tel.avg_detect_conf !== null
+        ? Number(tel.avg_detect_conf)
+        : detConfs.length
+          ? detConfs.reduce((a, b) => a + b, 0) / detConfs.length
+          : null;
+    const minDet =
+      tel.min_detect_conf !== undefined && tel.min_detect_conf !== null
+        ? Number(tel.min_detect_conf)
+        : detConfs.length
+          ? Math.min(...detConfs)
+          : null;
+    const avgOcr =
+      tel.avg_ocr_conf !== undefined && tel.avg_ocr_conf !== null
+        ? Number(tel.avg_ocr_conf)
+        : ocrConfs.length
+          ? ocrConfs.reduce((a, b) => a + b, 0) / ocrConfs.length
+          : null;
+    const minOcr =
+      tel.min_ocr_conf !== undefined && tel.min_ocr_conf !== null
+        ? Number(tel.min_ocr_conf)
+        : ocrConfs.length
+          ? Math.min(...ocrConfs)
+          : null;
+
+    const langTag = tel.detected_source_lang ? ` • ${String(tel.detected_source_lang).toUpperCase()}` : "";
+    const devTag = tel.device ? String(tel.device).toUpperCase() : "";
+    const scopeTag = isLastFallback ? " • Last" : "";
+
+    return `
+      <div class="cbt-hud-head">
+        <span class="cbt-hud-title">Debug Metrics${devTag ? ` (${devTag}${langTag})` : ""}${scopeTag}</span>
+        ${!isDetectOnly ? `<span class="cbt-hud-badge">Slowest: ${slowest.label} ${slowestPct}%</span>` : ""}
+      </div>
+      <div class="cbt-hud-grid">
+        ${stages
+          .map((s) => {
+            const pct = Math.round((s.ms / stageSum) * 100);
+            const isSlow = !isDetectOnly && s === slowest && s.ms > 0;
+            return `
+              <div class="cbt-hud-cell${isSlow ? " slow" : ""}">
+                <div class="cbt-hud-k">
+                  <span style="color:${s.color};">${s.label}</span>
+                  <span>${pct}%</span>
+                </div>
+                <div class="cbt-hud-v">${fmtStageMs(s.ms)}</div>
+              </div>
+            `;
+          })
+          .join("")}
+        <div class="cbt-hud-cell total">
+          <div class="cbt-hud-k"><span>Total</span><span>${tel.bubbles_detected ?? (bubbles || []).length}b</span></div>
+          <div class="cbt-hud-v">${fmtStageMs(tel.total_ms)}</div>
+        </div>
+      </div>
+      <div class="cbt-hud-bar">
+        ${stages
+          .map(
+            (s) =>
+              `<div style="width:${Math.max(2, (s.ms / stageSum) * 100)}%;background:${s.color};" title="${s.label}: ${fmtStageMs(s.ms)}"></div>`
+          )
+          .join("")}
+      </div>
+      <div class="cbt-hud-conf">
+        <span>Det Conf: <strong>${avgDet !== null ? `${(avgDet * 100).toFixed(0)}%` : "N/A"}</strong>${
+          minDet !== null ? ` (min ${(minDet * 100).toFixed(0)}%)` : ""
+        }</span>
+        <span>OCR Conf: <strong>${avgOcr !== null ? `${(avgOcr * 100).toFixed(0)}%` : "N/A"}</strong>${
+          minOcr !== null ? ` (min ${(minOcr * 100).toFixed(0)}%)` : ""
+        }</span>
+      </div>
+    `;
+  }
+
+  function extractConfSummary(tel, bubbles) {
+    const detConfs = (bubbles || []).map((b) => Number(b.confidence)).filter((n) => Number.isFinite(n));
+    const ocrConfs = (bubbles || [])
+      .map((b) => (b.ocr_confidence !== null && b.ocr_confidence !== undefined ? Number(b.ocr_confidence) : NaN))
+      .filter((n) => Number.isFinite(n));
+    const avgDet =
+      tel?.avg_detect_conf !== undefined && tel?.avg_detect_conf !== null
+        ? Number(tel.avg_detect_conf)
+        : detConfs.length
+          ? detConfs.reduce((a, b) => a + b, 0) / detConfs.length
+          : null;
+    const avgOcr =
+      tel?.avg_ocr_conf !== undefined && tel?.avg_ocr_conf !== null
+        ? Number(tel.avg_ocr_conf)
+        : ocrConfs.length
+          ? ocrConfs.reduce((a, b) => a + b, 0) / ocrConfs.length
+          : null;
+    return { avgDet, avgOcr };
+  }
+
+  function renderMetricsHud(st) {
+    const activeHasMetrics = Boolean(st?.telemetry);
+    const snap = activeHasMetrics
+      ? { telemetry: st.telemetry, bubbles: st.bubbles, isLast: false }
+      : lastMetricsSnapshot
+        ? { telemetry: lastMetricsSnapshot.telemetry, bubbles: lastMetricsSnapshot.bubbles, isLast: true }
+        : null;
+
+    // 1. Compact inline readout right inside the floating pill bar
+    if (barMetricsEl) {
+      const showInline = Boolean(settings.showDebugMetrics && !toolbarCollapsed && (snap || st?.status === "translating"));
+      barMetricsEl.classList.toggle("show", showInline);
+      if (showInline) {
+        if (st?.status === "translating" && !snap) {
+          barMetricsEl.innerHTML = `<span class="bm-time">RUN...</span>`;
+        } else if (snap) {
+          const { avgDet, avgOcr } = extractConfSummary(snap.telemetry, snap.bubbles);
+          const parts = [`<span class="bm-time">${fmtStageMs(snap.telemetry.total_ms)}</span>`];
+          if (avgDet !== null) {
+            parts.push(`<span class="bm-det">D:${(avgDet * 100).toFixed(0)}%</span>`);
+          }
+          if (avgOcr !== null) {
+            parts.push(`<span class="bm-ocr">O:${(avgOcr * 100).toFixed(0)}%</span>`);
+          }
+          barMetricsEl.innerHTML = parts.join(`<span class="bm-sep">·</span>`);
+        }
+      }
+    }
+
+    // 2. Expanded per-stage breakdown HUD (toggled open/closed by clicking the inline metrics chip)
+    const shouldShowHud = Boolean(
+      settings.showDebugMetrics &&
+        metricsHudExpanded &&
+        !toolbarCollapsed &&
+        !settingsPopoverOpen &&
+        snap?.telemetry
+    );
+    if (barMetricsEl) {
+      barMetricsEl.classList.toggle("expanded", shouldShowHud);
+    }
+    if (!metricsHudEl) return;
+    metricsHudEl.classList.toggle("show", shouldShowHud);
+    if (!shouldShowHud) return;
+    metricsHudEl.innerHTML = buildMetricsMarkup(snap.telemetry, snap.bubbles, snap.isLast);
+  }
+
   function renderToolbarState() {
+    mountShadowHost();
     const st = activePanel ? PANEL_STATE.get(activePanel) : null;
     const isBusy = st?.status === "translating";
 
@@ -1295,6 +1875,8 @@
       badgeSub.textContent = settings.sourceLang === "auto" ? "AUTO" : settings.sourceLang.toUpperCase();
       btnSettings.className = `cbt-badge-btn ${healthData?.ready_for_inference === false ? "offline" : ""}`;
     }
+
+    renderMetricsHud(st);
   }
 
   function renderDrawerBody() {
@@ -1389,6 +1971,12 @@
               ${SVG.box}
               Debug View
             </button>
+            <button class="cbt-toggle-pill cbt-has-tip ${
+              settings.showDebugMetrics ? "active" : ""
+            }" id="pill-metrics" data-tip-key="metrics">
+              ${SVG.metrics}
+              Timing &amp; Conf
+            </button>
           </div>
         </div>
 
@@ -1480,6 +2068,11 @@
           renderToolbarState();
         }
       });
+      drawerBody.querySelector("#pill-metrics")?.addEventListener("click", async () => {
+        const next = !settings.showDebugMetrics;
+        await saveSettings({ showDebugMetrics: next });
+        showToast(next ? "Timing & Confidence: ON" : "Timing & Confidence: OFF");
+      });
 
       drawerBody.querySelector("#btn-adv-toggle")?.addEventListener("click", () => {
         advancedOpen = !advancedOpen;
@@ -1527,25 +2120,34 @@
       const detectedTag = st?.telemetry?.detected_source_lang
         ? ` • ${String(st.telemetry.detected_source_lang).toUpperCase()}`
         : "";
+      const metricsBlock =
+        settings.showDebugMetrics && st?.telemetry
+          ? `<div class="cbt-card" style="gap:6px;">${buildMetricsMarkup(st.telemetry, bubbles)}</div>`
+          : "";
       drawerBody.innerHTML = !bubbles.length
-        ? `<div style="padding:20px 10px;text-align:center;font-size:11.5px;color:#7f8591;">
+        ? `${metricsBlock}<div style="padding:20px 10px;text-align:center;font-size:11.5px;color:#7f8591;">
             No OCR or translation results yet.<br/>Click Translate on the floating bar first.
            </div>`
         : `
+          ${metricsBlock}
           <div class="cbt-section-label">Detected Bubbles (${bubbles.length}${detectedTag})</div>
           ${bubbles
-            .map(
-              (b) => `
+            .map((b) => {
+              const ocrConfTag =
+                b.ocr_confidence !== null && b.ocr_confidence !== undefined
+                  ? ` · OCR ${(b.ocr_confidence * 100).toFixed(0)}%`
+                  : "";
+              return `
             <div class="cbt-bubble-item">
               <div class="cbt-bubble-meta">
-                <span>#${b.id} (${(b.confidence * 100).toFixed(0)}%)</span>
+                <span>#${b.id} Det ${(b.confidence * 100).toFixed(0)}%${ocrConfTag}</span>
                 <span>${b.skipped ? "SKIPPED" : `${b.font_size_used || "--"}px`}</span>
               </div>
               <div class="cbt-bubble-ocr">${escapeHtml(b.ocr_text || "(empty)")}</div>
               <div class="cbt-bubble-tr">${escapeHtml(b.translated_text || "-")}</div>
             </div>
-          `
-            )
+          `;
+            })
             .join("")}
           <button class="cbt-btn" id="btn-restore-orig">Restore Original</button>
         `;
@@ -1606,10 +2208,78 @@
       .replace(/"/g, "&quot;");
   }
 
+  // Prevent Chrome's native HTML5 image drag from hijacking toolbar dragging
+  barRowEl?.addEventListener("dragstart", (e) => e.preventDefault());
+
+  // Drag anywhere on the floating bar to move it freely across the entire screen
+  barRowEl?.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    hideShadowTip();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const rect = barRowEl.getBoundingClientRect();
+    const origLeft = rect.left;
+    const origTop = rect.top;
+    let moved = false;
+
+    const onMove = (ev) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) >= 6) {
+        moved = true;
+        rootEl.classList.add("dragging");
+      }
+      if (!moved) return;
+      ev.preventDefault();
+      const clamped = clampPinnedPos({ left: origLeft + dx, top: origTop + dy });
+      pinnedPos = clamped;
+      rootEl.style.left = `${clamped.left}px`;
+      rootEl.style.top = `${clamped.top}px`;
+      updateFlipDirection(clamped.left, clamped.top);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      rootEl.classList.remove("dragging");
+      if (moved && pinnedPos) {
+        // Suppress the single release click so dragging from any button never accidentally triggers it
+        const blockClick = (ce) => {
+          ce.preventDefault();
+          ce.stopPropagation();
+        };
+        barRowEl.addEventListener("click", blockClick, { capture: true, once: true });
+        setTimeout(() => barRowEl.removeEventListener("click", blockClick, { capture: true }), 120);
+        try {
+          sessionStorage.setItem("cbt_toolbar_pos", JSON.stringify(pinnedPos));
+        } catch {}
+      }
+    };
+
+    window.addEventListener("pointermove", onMove, { passive: false });
+    window.addEventListener("pointerup", onUp, { passive: true });
+    window.addEventListener("pointercancel", onUp, { passive: true });
+  });
+
+  // Double-click the logo button to reset back to auto-following panels
+  brandBtn.addEventListener("dblclick", () => {
+    if (!pinnedPos) return;
+    pinnedPos = null;
+    try {
+      sessionStorage.removeItem("cbt_toolbar_pos");
+    } catch {}
+    showToast("Floating bar reset to auto-follow");
+    schedulePositionUpdate();
+  });
+
   // Toolbar interactions
   brandBtn.addEventListener("click", () => {
     toolbarCollapsed = !toolbarCollapsed;
-    if (toolbarCollapsed) settingsPopoverOpen = false;
+    if (toolbarCollapsed) {
+      settingsPopoverOpen = false;
+      metricsHudExpanded = false;
+    }
     drawerEl.classList.toggle("open", settingsPopoverOpen);
     renderToolbarState();
   });
@@ -1691,11 +2361,25 @@
 
   btnSettings.addEventListener("click", () => {
     settingsPopoverOpen = !settingsPopoverOpen;
+    if (settingsPopoverOpen) {
+      metricsHudExpanded = false;
+    }
     drawerEl.classList.toggle("open", settingsPopoverOpen);
     if (settingsPopoverOpen) {
       renderDrawerBody();
       refreshHealth(false);
     }
+    schedulePositionUpdate();
+  });
+
+  // Click the yellow/green/blue metrics chip (e.g. "6.68s · D:94% · O:62%") to toggle the Debug Metrics box below
+  barMetricsEl?.addEventListener("click", () => {
+    metricsHudExpanded = !metricsHudExpanded;
+    if (metricsHudExpanded && settingsPopoverOpen) {
+      settingsPopoverOpen = false;
+      drawerEl.classList.remove("open");
+    }
+    renderToolbarState();
     schedulePositionUpdate();
   });
 
@@ -1711,6 +2395,10 @@
   document.addEventListener(
     "mouseover",
     (e) => {
+      if (!isContextValid()) {
+        handleContextInvalidated();
+        return;
+      }
       const target = e.target;
       if (!(target instanceof Element)) return;
       if (target.closest("#cbt-floating-host")) return;
@@ -1838,6 +2526,10 @@
   });
 
   function handleViewportChange() {
+    if (!isContextValid()) {
+      handleContextInvalidated();
+      return;
+    }
     schedulePositionUpdate();
     if (settings.autoTranslate && isHostEnabled(settings, HOST_NAME)) {
       scheduleAutoScan(250);
@@ -1872,7 +2564,11 @@
     });
 
     // Lightweight heartbeat catches lazy-loaded panels that finish decoding without DOM mutations
-    setInterval(() => {
+    autoHeartbeatId = setInterval(() => {
+      if (!isContextValid()) {
+        handleContextInvalidated();
+        return;
+      }
       if (
         !document.hidden &&
         settings.autoTranslate &&

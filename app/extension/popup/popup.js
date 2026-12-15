@@ -34,6 +34,7 @@
     optEdge: document.getElementById("opt-edge"),
     optDebug: document.getElementById("opt-debug"),
     optToolbar: document.getElementById("opt-toolbar"),
+    optMetrics: document.getElementById("opt-metrics"),
     advTrigger: document.getElementById("adv-trigger"),
     advContent: document.getElementById("adv-content"),
     actionsTrigger: document.getElementById("actions-trigger"),
@@ -224,6 +225,7 @@
     els.optEdge.classList.toggle("active", Boolean(settings.filterEdgeBanners));
     els.optDebug.classList.toggle("active", settings.viewMode === "debug");
     els.optToolbar.classList.toggle("active", Boolean(settings.showFloatingToolbar));
+    els.optMetrics?.classList.toggle("active", Boolean(settings.showDebugMetrics));
 
     els.rngConf.value = String(settings.confThreshold);
     els.confVal.textContent = settings.confThreshold.toFixed(2);
@@ -262,6 +264,31 @@
             ? `AUTO (${String(item.detectedSourceLang).toUpperCase()})`
             : (item.sourceLang || "").toUpperCase();
 
+        const fmtStage = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`);
+        let metricsHtml = "";
+        if (settings.showDebugMetrics && t.detect_ms !== undefined) {
+          const stages = [
+            { k: "Det", ms: Number(t.detect_ms || 0) },
+            { k: "OCR", ms: Number(t.ocr_ms || 0) },
+            { k: "MT", ms: Number(t.translate_ms || 0) },
+            { k: "Inp", ms: Number(t.inpaint_ms || 0) },
+            { k: "Ren", ms: Number(t.render_ms || 0) },
+          ];
+          const maxMs = Math.max(...stages.map((s) => s.ms), 0.1);
+          const stageChips = stages
+            .map((s) => `<span class="hm-chip${s.ms === maxMs && s.ms > 0 ? " slow" : ""}">${s.k} ${fmtStage(s.ms)}</span>`)
+            .join("");
+          const detConf =
+            t.avg_detect_conf !== undefined && t.avg_detect_conf !== null
+              ? `<span class="hm-chip conf">DetConf ${(t.avg_detect_conf * 100).toFixed(0)}%</span>`
+              : "";
+          const ocrConf =
+            t.avg_ocr_conf !== undefined && t.avg_ocr_conf !== null
+              ? `<span class="hm-chip conf">OCRConf ${(t.avg_ocr_conf * 100).toFixed(0)}%</span>`
+              : "";
+          metricsHtml = `<div class="history-metrics">${stageChips}${detConf}${ocrConf}</div>`;
+        }
+
         return `
           <div class="history-card">
             <div class="history-title">${escapeHtml(item.pageTitle || "Comic Page")}</div>
@@ -271,6 +298,7 @@
               <span>${t.bubbles_translated ?? 0}/${t.bubbles_detected ?? 0} bubbles</span>
               <span>${t.total_ms ? `${Math.round(t.total_ms)} ms` : ""}</span>
             </div>
+            ${metricsHtml}
             ${bubblesHtml ? `<div class="bubble-preview">${bubblesHtml}</div>` : ""}
           </div>
         `;
@@ -332,6 +360,11 @@
   els.optToolbar.addEventListener("click", () =>
     saveSettings({ showFloatingToolbar: !settings.showFloatingToolbar })
   );
+  els.optMetrics?.addEventListener("click", () => {
+    const next = !settings.showDebugMetrics;
+    saveSettings({ showDebugMetrics: next });
+    showToast(next ? "Timing & Confidence: ON" : "Timing & Confidence: OFF");
+  });
 
   els.rngConf.addEventListener("input", (e) => {
     els.confVal.textContent = Number(e.target.value).toFixed(2);

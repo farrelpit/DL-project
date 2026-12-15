@@ -498,7 +498,10 @@ def draw_debug_overlay(image: Image.Image, bubbles: List[BubbleResult]) -> Image
             border_rgba = (16, 185, 129, 245)  # Emerald
             fill_rgba = (16, 185, 129, 32)
             badge_bg = (6, 95, 70, 238)
-            label = f"#{bubble.id} {bubble.confidence:.2f}"
+            if bubble.ocr_confidence is not None:
+                label = f"#{bubble.id} D:{bubble.confidence:.2f} O:{bubble.ocr_confidence:.2f}"
+            else:
+                label = f"#{bubble.id} {bubble.confidence:.2f}"
 
         draw.rectangle([x1, y1, x2, y2], fill=fill_rgba, outline=border_rgba, width=stroke_w)
 

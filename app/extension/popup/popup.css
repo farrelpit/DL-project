@@ -575,19 +575,23 @@ input[type="range"] {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
   font-size: 11.5px;
 }
 
 .info-row span,
 .card-row span {
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .info-row strong {
   font-family: "Fira Code", ui-monospace, monospace;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   color: var(--text-primary);
+  text-align: right;
+  word-break: break-word;
 }
 
 .history-title {
@@ -626,6 +630,85 @@ input[type="range"] {
   color: var(--text-muted);
 }
 
+/* Debug Checklist & Metrics Chips */
+.check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 14px;
+  background: var(--bg-control);
+  border: 1px solid var(--outline);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.check-item:hover {
+  border-color: var(--outline-strong);
+  background: var(--bg-control-hover);
+}
+
+.check-item input[type="checkbox"] {
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--pastel-ice);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.check-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.check-text span {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.check-text small {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.3;
+}
+
+.history-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--outline);
+  font-family: "Fira Code", ui-monospace, monospace;
+  font-size: 9.5px;
+}
+
+.hm-chip {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-secondary);
+}
+
+.hm-chip.slow {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.hm-chip.conf {
+  background: rgba(167, 243, 208, 0.12);
+  color: #a7f3d0;
+}
+
 .url-row {
   display: flex;
   gap: 8px;
@@ -633,6 +716,9 @@ input[type="range"] {
 
 .url-row .input {
   flex: 1;
+  min-width: 0;
+  padding: 7px 9px;
+  font-size: 11px;
 }
 
 .empty-state {

@@ -5,13 +5,13 @@
   const STORAGE_KEY_SETTINGS = "cbt_settings";
   const STORAGE_KEY_HISTORY = "cbt_history";
   const MAX_HISTORY_ITEMS = 20;
-  const SETTINGS_VERSION = 2;
+  const SETTINGS_VERSION = 3;
 
   const DEFAULT_SETTINGS = {
     settingsVersion: SETTINGS_VERSION,
     enabled: true,
     disabledHosts: [],
-    autoTranslate: false,
+    autoTranslate: true,
     apiBaseUrl: "http://127.0.0.1:8000",
     modelId: "manwga_exp5_dark_yolov8s",
     translatorEngine: "google",
@@ -21,6 +21,7 @@
     filterEdgeBanners: true,
     viewMode: "translated",
     showFloatingToolbar: true,
+    showDebugMetrics: false,
     minImageSize: 220,
   };
 
@@ -92,6 +93,7 @@
     auto: "Automatically translate visible and newly scrolled panels.",
     edge: "Filter flat scanlator watermarks in top/bottom 4% edges.",
     debug: "Overlay YOLOv8 bounding boxes, confidence scores, and reading order.",
+    metrics: "Show per-stage timing (Detect, OCR, Translate, Inpaint, Render) and Detect/OCR confidence stats.",
     toolbar: "Show compact floating toolbar over comic panels on web pages.",
     conf: "Detection confidence (0.15 = higher recall, 0.85 = stricter precision).",
     view: "Switch display between Translated, Debug Boxes, or Clean Inpainted.",
@@ -103,9 +105,17 @@
   function mergeSettings(raw) {
     const merged = Object.assign({}, DEFAULT_SETTINGS, raw || {});
     const prevVersion = raw ? Number(raw.settingsVersion || 1) : SETTINGS_VERSION;
-    if (prevVersion < SETTINGS_VERSION) {
+    if (prevVersion < 2) {
       // One-time migration from v1 default ('ja') to v2 default ('auto')
       merged.sourceLang = "auto";
+    }
+    if (prevVersion < 3) {
+      // One-time migration to v3 defaults: Auto Translate ON, Edge Filter ON, Debug View OFF
+      merged.autoTranslate = true;
+      merged.filterEdgeBanners = true;
+      if (merged.viewMode === "debug") {
+        merged.viewMode = "translated";
+      }
     }
     merged.settingsVersion = SETTINGS_VERSION;
     if (!VALID_SOURCE_LANGS.has(merged.sourceLang)) {
@@ -114,6 +124,7 @@
     if (!Array.isArray(merged.disabledHosts)) {
       merged.disabledHosts = [];
     }
+    merged.showDebugMetrics = Boolean(merged.showDebugMetrics);
     merged.confThreshold = Math.max(0.15, Math.min(0.85, Number(merged.confThreshold) || 0.30));
     merged.minImageSize = Math.max(100, Math.min(800, Number(merged.minImageSize) || 220));
     merged.apiBaseUrl = String(merged.apiBaseUrl || DEFAULT_SETTINGS.apiBaseUrl).replace(/\/+$/, "");

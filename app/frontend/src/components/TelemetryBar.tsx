@@ -11,10 +11,13 @@ interface TelemetryBarProps {
     filtered_edge: number;
     model_used: string;
     device: string;
+    avg_detect_conf?: number | null;
+    min_detect_conf?: number | null;
   } | null;
 }
 
 const fmtMs = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)} ms`);
+const fmtPct = (v?: number | null) => (v !== undefined && v !== null ? `${(v * 100).toFixed(0)}%` : "N/A");
 
 export const TelemetryBar: React.FC<TelemetryBarProps> = ({ telemetry, detectOnlyMeta }) => {
   if (!telemetry && !detectOnlyMeta) {
@@ -45,9 +48,12 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({ telemetry, detectOnl
           </p>
         </div>
         <div className="rounded-lg bg-slate-950/70 px-3 py-2 border border-slate-800/80">
-          <p className="text-[10px] uppercase tracking-wider text-slate-400">FP Filtered</p>
-          <p className="mt-0.5 font-mono text-xs font-medium text-amber-300">
-            Nested: {detectOnlyMeta.filtered_nested} • Edge: {detectOnlyMeta.filtered_edge}
+          <p className="text-[10px] uppercase tracking-wider text-slate-400">Detect Conf</p>
+          <p className="mt-0.5 font-mono text-xs font-semibold text-emerald-300">
+            avg {fmtPct(detectOnlyMeta.avg_detect_conf)}
+            {detectOnlyMeta.min_detect_conf != null && (
+              <span className="text-slate-400"> (min {fmtPct(detectOnlyMeta.min_detect_conf)})</span>
+            )}
           </p>
         </div>
         <div className="rounded-lg bg-slate-950/70 px-3 py-2 border border-slate-800/80">
@@ -69,22 +75,34 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({ telemetry, detectOnl
     { label: "Render", ms: t.render_ms, color: "text-pink-400", bar: "bg-pink-500" },
   ];
   const stageSum = Math.max(1, stages.reduce((acc, s) => acc + s.ms, 0));
+  const slowestStage = stages.reduce((best, s) => (s.ms > best.ms ? s : best), stages[0]);
 
   return (
     <div className="space-y-2.5 rounded-2xl border border-slate-800/90 bg-slate-900/75 p-3.5">
       {/* Stage Cards */}
       <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
-        {stages.map((s) => (
-          <div
-            key={s.label}
-            className="rounded-xl border border-slate-800/80 bg-slate-950/70 px-2.5 py-2"
-          >
-            <p className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
-              {s.label}
-            </p>
-            <p className={`mt-0.5 font-mono text-sm font-semibold ${s.color}`}>{fmtMs(s.ms)}</p>
-          </div>
-        ))}
+        {stages.map((s) => {
+          const sharePct = Math.round((s.ms / stageSum) * 100);
+          const isSlowest = s.label === slowestStage.label && s.ms > 0;
+          return (
+            <div
+              key={s.label}
+              className={`rounded-xl border px-2.5 py-2 ${
+                isSlowest
+                  ? "border-amber-500/45 bg-amber-500/10"
+                  : "border-slate-800/80 bg-slate-950/70"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                <span>{s.label}</span>
+                <span className={isSlowest ? "font-mono text-amber-300" : "font-mono text-slate-500"}>
+                  {sharePct}%
+                </span>
+              </div>
+              <p className={`mt-0.5 font-mono text-sm font-semibold ${s.color}`}>{fmtMs(s.ms)}</p>
+            </div>
+          );
+        })}
         <div className="rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-2">
           <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-indigo-300">
             <Timer className="h-3 w-3" />
@@ -129,6 +147,14 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({ telemetry, detectOnl
           {t.cache_hits > 0 && (
             <span className="font-mono text-violet-300">Cache hits: {t.cache_hits}</span>
           )}
+          <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+            Det Conf: {fmtPct(t.avg_detect_conf)}
+            {t.min_detect_conf != null && ` (min ${fmtPct(t.min_detect_conf)})`}
+          </span>
+          <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+            OCR Conf: {fmtPct(t.avg_ocr_conf)}
+            {t.min_ocr_conf != null && ` (min ${fmtPct(t.min_ocr_conf)})`}
+          </span>
         </div>
         <div className="flex items-center gap-3 font-mono text-[11px]">
           <span className="inline-flex items-center gap-1">

@@ -9,12 +9,38 @@ const {
   mergeSettings,
 } = self.CBT_SHARED;
 
+async function reinjectOpenTabs() {
+  if (!chrome.scripting || !chrome.tabs) return;
+  try {
+    const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    for (const tab of tabs) {
+      if (!tab.id || tab.discarded) continue;
+      try {
+        await chrome.scripting.insertCSS({
+          target: { tabId: tab.id },
+          files: ["content/content.css"],
+        });
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ["shared/constants.js", "content/content.js"],
+        });
+      } catch {
+        // Ignore protected or unloaded tabs
+      }
+    }
+  } catch (err) {
+    console.warn("[ComicDL] Auto-reinject skipped:", err);
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   const existing = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
   const raw = existing[STORAGE_KEY_SETTINGS];
   if (!raw || Number(raw.settingsVersion || 1) < SETTINGS_VERSION) {
     await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: mergeSettings(raw) });
   }
+  // Automatically re-inject fresh content scripts into open tabs so Reload never leaves stale invalidated bars
+  await reinjectOpenTabs();
 });
 
 async function getSettings() {
@@ -71,83 +97,94 @@ function guessExtension(mimeType) {
 }
 
 async function handleApiTranslate(payload) {
-  const settings = mergeSettings(payload.settings || (await getSettings()));
-  const apiBase = settings.apiBaseUrl;
-
-  let imageBlob;
-  if (payload.imageDataUrl) {
-    imageBlob = await dataUrlToBlob(payload.imageDataUrl);
-  } else if (payload.imageUrl) {
-    imageBlob = await fetchImageAsBlob(payload.imageUrl, payload.pageUrl);
-  } else {
-    throw new Error("No image provided for processing.");
-  }
-
-  // If image type isn't standard PNG/JPEG/WEBP (e.g. octet-stream or AVIF fallback), prefer png if converted
-  const ext = guessExtension(imageBlob.type);
-  const fileName = `panel_${Date.now()}.${ext}`;
-
-  const form = new FormData();
-  form.append("file", imageBlob, fileName);
-  form.append("source_lang", settings.sourceLang);
-  form.append("model_id", settings.modelId || "");
-  form.append("conf_threshold", String(settings.confThreshold));
-  form.append("filter_edge_banners", String(Boolean(settings.filterEdgeBanners)));
-
-  let endpoint = `${apiBase}/api/translate`;
-  if (payload.detectOnly) {
-    endpoint = `${apiBase}/api/detect-only`;
-  } else {
-    form.append("target_lang", settings.targetLang);
-    form.append("translator_engine", settings.translatorEngine || "google");
-  }
-
-  let resp;
-  try {
-    resp = await fetch(endpoint, { method: "POST", body: form });
-  } catch (networkErr) {
-    throw new Error(
-      `Cannot reach DL backend (${apiBase}). Make sure FastAPI server is running.`
-    );
-  }
-
-  if (!resp.ok) {
-    let detail = `HTTP ${resp.status}`;
+  // Keep MV3 service worker awake during long local CPU inference (>30s)
+  const keepAlive = setInterval(() => {
     try {
-      const errJson = await resp.json();
-      if (errJson && errJson.detail) detail = errJson.detail;
-    } catch {
-      // ignore parse failure
+      chrome.runtime.getPlatformInfo(() => {});
+    } catch {}
+  }, 20000);
+  try {
+    const settings = mergeSettings(payload.settings || (await getSettings()));
+    const apiBase = settings.apiBaseUrl;
+
+    let imageBlob;
+    if (payload.imageDataUrl) {
+      imageBlob = await dataUrlToBlob(payload.imageDataUrl);
+    } else if (payload.imageUrl) {
+      imageBlob = await fetchImageAsBlob(payload.imageUrl, payload.pageUrl);
+    } else {
+      throw new Error("No image provided for processing.");
     }
-    throw new Error(detail);
+
+    // If image type isn't standard PNG/JPEG/WEBP (e.g. octet-stream or AVIF fallback), prefer png if converted
+    const ext = guessExtension(imageBlob.type);
+    const fileName = `panel_${Date.now()}.${ext}`;
+
+    const form = new FormData();
+    form.append("file", imageBlob, fileName);
+    form.append("source_lang", settings.sourceLang);
+    form.append("model_id", settings.modelId || "");
+    form.append("conf_threshold", String(settings.confThreshold));
+    form.append("filter_edge_banners", String(Boolean(settings.filterEdgeBanners)));
+
+    let endpoint = `${apiBase}/api/translate`;
+    if (payload.detectOnly) {
+      endpoint = `${apiBase}/api/detect-only`;
+    } else {
+      form.append("target_lang", settings.targetLang);
+      form.append("translator_engine", settings.translatorEngine || "google");
+    }
+
+    let resp;
+    try {
+      resp = await fetch(endpoint, { method: "POST", body: form });
+    } catch (networkErr) {
+      throw new Error(
+        `Cannot reach DL backend (${apiBase}). Make sure FastAPI server is running.`
+      );
+    }
+
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const errJson = await resp.json();
+        if (errJson && errJson.detail) detail = errJson.detail;
+      } catch {
+        // ignore parse failure
+      }
+      throw new Error(detail);
+    }
+
+    const data = await resp.json();
+
+    if (!payload.detectOnly && data && data.telemetry) {
+      await appendHistory({
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: Date.now(),
+        pageTitle: payload.pageTitle || "Comic Page",
+        pageUrl: payload.pageUrl || "",
+        imageUrl: payload.imageUrl || "",
+        sourceLang: settings.sourceLang,
+        detectedSourceLang: data.telemetry.detected_source_lang || null,
+        targetLang: settings.targetLang,
+        modelUsed: data.telemetry.model_used || settings.modelId,
+        translatorEngine: data.telemetry.translator_engine || settings.translatorEngine,
+        telemetry: data.telemetry,
+        bubbles: (data.bubbles || []).map((b) => ({
+          id: b.id,
+          confidence: b.confidence,
+          ocr_confidence: b.ocr_confidence ?? null,
+          ocr_text: b.ocr_text,
+          translated_text: b.translated_text,
+          skipped: b.skipped,
+        })),
+      });
+    }
+
+    return data;
+  } finally {
+    clearInterval(keepAlive);
   }
-
-  const data = await resp.json();
-
-  if (!payload.detectOnly && data && data.telemetry) {
-    await appendHistory({
-      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      timestamp: Date.now(),
-      pageTitle: payload.pageTitle || "Comic Page",
-      pageUrl: payload.pageUrl || "",
-      imageUrl: payload.imageUrl || "",
-      sourceLang: settings.sourceLang,
-      detectedSourceLang: data.telemetry.detected_source_lang || null,
-      targetLang: settings.targetLang,
-      modelUsed: data.telemetry.model_used || settings.modelId,
-      translatorEngine: data.telemetry.translator_engine || settings.translatorEngine,
-      telemetry: data.telemetry,
-      bubbles: (data.bubbles || []).map((b) => ({
-        id: b.id,
-        confidence: b.confidence,
-        ocr_text: b.ocr_text,
-        translated_text: b.translated_text,
-        skipped: b.skipped,
-      })),
-    });
-  }
-
-  return data;
 }
 
 async function handleHealthCheck(apiBaseUrl, reload = false) {

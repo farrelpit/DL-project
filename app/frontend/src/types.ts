@@ -31,6 +31,7 @@ export interface BubbleResult {
   id: number;
   bbox: [number, number, number, number];
   confidence: number;
+  ocr_confidence?: number | null;
   ocr_text: string;
   normalized_text: string;
   translated_text: string;
@@ -62,6 +63,10 @@ export interface TelemetryData {
   translator_engine: string;
   cache_hits: number;
   detected_source_lang?: string | null;
+  avg_detect_conf?: number | null;
+  min_detect_conf?: number | null;
+  avg_ocr_conf?: number | null;
+  min_ocr_conf?: number | null;
 }
 
 export interface TranslateResponse {
@@ -119,4 +124,5 @@ export interface TranslationConfig {
   confThreshold: number;
   filterEdgeBanners: boolean;
   translatorEngine: TranslatorEngine;
+  showDebugMetrics: boolean;
 }

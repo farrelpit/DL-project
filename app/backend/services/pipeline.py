@@ -142,6 +142,13 @@ def run_full_translation(
     bubbles_skipped = sum(1 for b in bubbles if b.skipped)
     bubbles_translated = len(bubbles) - bubbles_skipped
 
+    det_confs = [b.confidence for b in bubbles]
+    ocr_confs = [b.ocr_confidence for b in bubbles if b.ocr_confidence is not None]
+    avg_detect_conf = round(sum(det_confs) / len(det_confs), 4) if det_confs else None
+    min_detect_conf = round(min(det_confs), 4) if det_confs else None
+    avg_ocr_conf = round(sum(ocr_confs) / len(ocr_confs), 4) if ocr_confs else None
+    min_ocr_conf = round(min(ocr_confs), 4) if ocr_confs else None
+
     telemetry = TelemetryData(
         detect_ms=det.detect_ms,
         ocr_ms=ocr_ms,
@@ -162,6 +169,10 @@ def run_full_translation(
         translator_engine=translator_engine,
         cache_hits=cache_hits,
         detected_source_lang=resolved_lang or detected_lang,
+        avg_detect_conf=avg_detect_conf,
+        min_detect_conf=min_detect_conf,
+        avg_ocr_conf=avg_ocr_conf,
+        min_ocr_conf=min_ocr_conf,
     )
 
     return TranslateResponse(
