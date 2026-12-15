@@ -47,6 +47,38 @@ def is_meaningful_text(text: str) -> bool:
     return any(ch.isalnum() for ch in text)
 
 
+def has_interior_text_strokes(crop: Image.Image) -> bool:
+    """Return True only if the inner ellipse of the crop contains stroke-like contrast.
+
+    Prevents VisionEncoderDecoder OCR models (like manga-ocr) from hallucinating text on
+    solid dark character silhouettes, blank panels, or flat false-positive detections.
+    """
+    gray = np.array(crop.convert("L"), dtype=np.float32)
+    h, w = gray.shape[:2]
+    if h < 12 or w < 12:
+        return False
+
+    yy, xx = np.ogrid[:h, :w]
+    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+    ry, rx = max(h / 2.0, 1.0), max(w / 2.0, 1.0)
+    norm_r2 = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
+
+    # Focus strictly on interior (radius <= 0.72) to ignore outer bubble borders / speed-lines
+    inner_mask = norm_r2 <= (0.72**2)
+    if np.count_nonzero(inner_mask) < 24:
+        inner_mask = np.ones((h, w), dtype=bool)
+
+    pixels = gray[inner_mask]
+    p2, p98 = np.percentile(pixels, [2.0, 98.0])
+    if (p98 - p2) < 42.0:
+        return False
+
+    median_val = float(np.median(pixels))
+    stroke_pixels = int(np.count_nonzero(np.abs(pixels - median_val) >= 30.0))
+    stroke_ratio = stroke_pixels / float(pixels.size)
+    return stroke_pixels >= 12 and stroke_ratio >= 0.008
+
+
 def normalize_english_comic_text(text: str) -> str:
     """Normalize ALL-CAPS Western comic dialogue to natural sentence case for better MT quality."""
     cleaned = re.sub(r"-\s+", "", text.strip())
@@ -179,6 +211,9 @@ class OCRService:
 
     def extract_text(self, crop: Image.Image, source_lang: str) -> Tuple[str, str]:
         """Run OCR on a single bubble crop; auto-inverts dark bubbles for much higher accuracy."""
+        if not has_interior_text_strokes(crop):
+            return "", ""
+
         is_dark = _is_dark_crop(crop)
 
         if source_lang == "ja":

@@ -117,12 +117,17 @@ def filter_edge_banners(
     max_aspect_ratio: float = EDGE_BANNER_MAX_ASPECT_RATIO,
     min_height_ratio: float = EDGE_BANNER_MIN_HEIGHT_RATIO,
 ) -> Tuple[List[RawDetection], int]:
-    """Drop flat scanlator banners / publisher footnotes hugging the top or bottom 4% page edge."""
+    """Drop flat scanlator banners / publisher footnotes hugging the top or bottom page edge."""
     if not detections or img_h <= 0:
         return list(detections), 0
 
-    top_limit = img_h * margin_ratio
-    bottom_limit = img_h * (1.0 - margin_ratio)
+    # On tall webtoon strips (e.g. 800x15000), scale edge zone to a single screen-page height
+    # rather than 4% of 15,000px so real bubbles near the top/bottom are never dropped.
+    is_tall_strip = img_w > 0 and img_h > int(img_w * 2.0)
+    ref_h = min(img_h, int(img_w * 1.6)) if is_tall_strip else img_h
+
+    top_limit = ref_h * margin_ratio
+    bottom_limit = img_h - (ref_h * margin_ratio)
 
     kept: List[RawDetection] = []
     dropped = 0
@@ -131,10 +136,11 @@ def filter_edge_banners(
         near_top = det.y1 <= top_limit
         near_bottom = det.y2 >= bottom_limit
         aspect_ratio = det.width / max(det.height, 1)
-        height_ratio = det.height / max(img_h, 1)
+        height_ratio = det.height / max(ref_h, 1)
 
         if (near_top or near_bottom) and (
-            aspect_ratio > max_aspect_ratio or height_ratio < min_height_ratio
+            aspect_ratio > max_aspect_ratio
+            or (height_ratio < min_height_ratio and (not is_tall_strip or aspect_ratio > 2.2))
         ):
             dropped += 1
         else:
@@ -357,6 +363,144 @@ class DetectorService:
                 self._loaded_models[selected.id] = model
         return model, selected
 
+    @staticmethod
+    def _build_tile_windows(img_w: int, img_h: int) -> List[Tuple[int, int, int, int]]:
+        """Build overlapping square-ish tiles for tall webtoon strips or wide spreads."""
+        if img_h > int(img_w * 1.65):
+            tile_h = max(int(round(img_w * 1.35)), 640)
+            if tile_h >= img_h:
+                return [(0, 0, img_w, img_h)]
+            overlap = max(int(round(tile_h * 0.28)), 180)
+            stride = max(120, tile_h - overlap)
+            windows: List[Tuple[int, int, int, int]] = []
+            y = 0
+            while y < img_h:
+                y2 = min(img_h, y + tile_h)
+                y1 = max(0, y2 - tile_h)
+                windows.append((0, y1, img_w, y2))
+                if y2 >= img_h:
+                    break
+                y += stride
+            return windows
+
+        if img_w > int(img_h * 1.65):
+            tile_w = max(int(round(img_h * 1.35)), 640)
+            if tile_w >= img_w:
+                return [(0, 0, img_w, img_h)]
+            overlap = max(int(round(tile_w * 0.28)), 180)
+            stride = max(120, tile_w - overlap)
+            windows = []
+            x = 0
+            while x < img_w:
+                x2 = min(img_w, x + tile_w)
+                x1 = max(0, x2 - tile_w)
+                windows.append((x1, 0, x2, img_h))
+                if x2 >= img_w:
+                    break
+                x += stride
+            return windows
+
+        return [(0, 0, img_w, img_h)]
+
+    @staticmethod
+    def _merge_tile_detections(
+        candidates: List[Tuple[RawDetection, bool]],
+        iou_threshold: float = 0.42,
+    ) -> List[RawDetection]:
+        """Merge detections across overlapping tiles, preferring unclipped full bubbles."""
+        if not candidates:
+            return []
+        # Prefer unclipped boxes over seam-clipped boxes, then higher confidence
+        ordered = sorted(candidates, key=lambda item: (not item[1], item[0].confidence), reverse=True)
+        kept: List[RawDetection] = []
+        for cand, _ in ordered:
+            cand_area = max(cand.area, 1.0)
+            duplicate = False
+            for existing in kept:
+                inter = _intersection_area(existing, cand)
+                if inter <= 0.0:
+                    continue
+                union = max(existing.area + cand_area - inter, 1.0)
+                iou = inter / union
+                if iou >= iou_threshold:
+                    duplicate = True
+                    break
+            if not duplicate:
+                kept.append(cand)
+        return kept
+
+    def _run_yolo_tiles(
+        self,
+        model: Any,
+        rgb: Image.Image,
+        imgsz: int,
+        conf_threshold: float,
+        device: str,
+    ) -> List[RawDetection]:
+        img_w, img_h = rgb.size
+        windows = self._build_tile_windows(img_w, img_h)
+
+        if len(windows) == 1:
+            results = model.predict(
+                source=rgb,
+                imgsz=imgsz,
+                conf=float(conf_threshold),
+                iou=DEFAULT_IOU_NMS,
+                device=device,
+                verbose=False,
+            )
+            raw: List[RawDetection] = []
+            if results and results[0].boxes is not None and len(results[0].boxes) > 0:
+                boxes = results[0].boxes
+                for coords, conf in zip(boxes.xyxy.cpu().tolist(), boxes.conf.cpu().tolist()):
+                    x1 = max(0, min(img_w - 1, int(round(coords[0]))))
+                    y1 = max(0, min(img_h - 1, int(round(coords[1]))))
+                    x2 = max(x1 + 1, min(img_w, int(round(coords[2]))))
+                    y2 = max(y1 + 1, min(img_h, int(round(coords[3]))))
+                    if (x2 - x1) >= 6 and (y2 - y1) >= 6:
+                        raw.append(RawDetection(x1=x1, y1=y1, x2=x2, y2=y2, confidence=float(conf)))
+            return raw
+
+        candidates: List[Tuple[RawDetection, bool]] = []
+        batch_size = 8
+        for start in range(0, len(windows), batch_size):
+            chunk_win = windows[start : start + batch_size]
+            crops = [rgb.crop(win) for win in chunk_win]
+            results = model.predict(
+                source=crops,
+                imgsz=imgsz,
+                conf=float(conf_threshold),
+                iou=DEFAULT_IOU_NMS,
+                device=device,
+                verbose=False,
+            )
+            for (wx1, wy1, wx2, wy2), res in zip(chunk_win, results):
+                if res.boxes is None or len(res.boxes) == 0:
+                    continue
+                tile_w = wx2 - wx1
+                tile_h = wy2 - wy1
+                for coords, conf in zip(res.boxes.xyxy.cpu().tolist(), res.boxes.conf.cpu().tolist()):
+                    lx1, ly1, lx2, ly2 = coords
+                    clipped_seam = (
+                        (wy1 > 0 and ly1 <= 3.0)
+                        or (wy2 < img_h and ly2 >= tile_h - 3.0)
+                        or (wx1 > 0 and lx1 <= 3.0)
+                        or (wx2 < img_w and lx2 >= tile_w - 3.0)
+                    )
+                    gx1 = max(0, min(img_w - 1, int(round(wx1 + lx1))))
+                    gy1 = max(0, min(img_h - 1, int(round(wy1 + ly1))))
+                    gx2 = max(gx1 + 1, min(img_w, int(round(wx1 + lx2))))
+                    gy2 = max(gy1 + 1, min(img_h, int(round(wy1 + ly2))))
+                    if (gx2 - gx1) >= 6 and (gy2 - gy1) >= 6:
+                        candidates.append(
+                            (
+                                RawDetection(x1=gx1, y1=gy1, x2=gx2, y2=gy2, confidence=float(conf)),
+                                clipped_seam,
+                            )
+                        )
+
+        return self._merge_tile_detections(candidates)
+
     def detect(
         self,
         image: Image.Image,
@@ -365,34 +509,20 @@ class DetectorService:
         filter_edge: bool = True,
         source_lang: str = "ja",
     ) -> DetectionOutput:
-        """Run YOLOv8 detection + containment suppression + edge-banner filter + reading order."""
+        """Run YOLOv8 detection (tiled for long webtoons) + post-processing + reading order."""
         rgb = image.convert("RGB")
         img_w, img_h = rgb.size
         model, info = self._resolve_and_load(model_id)
         device = self.get_device()
 
         t0 = time.perf_counter()
-        results = model.predict(
-            source=rgb,
+        raw = self._run_yolo_tiles(
+            model=model,
+            rgb=rgb,
             imgsz=info.imgsz,
-            conf=float(conf_threshold),
-            iou=DEFAULT_IOU_NMS,
+            conf_threshold=conf_threshold,
             device=device,
-            verbose=False,
         )
-
-        raw: List[RawDetection] = []
-        if results and results[0].boxes is not None and len(results[0].boxes) > 0:
-            boxes = results[0].boxes
-            xyxy_list = boxes.xyxy.cpu().tolist()
-            conf_list = boxes.conf.cpu().tolist()
-            for coords, conf in zip(xyxy_list, conf_list):
-                x1 = max(0, min(img_w - 1, int(round(coords[0]))))
-                y1 = max(0, min(img_h - 1, int(round(coords[1]))))
-                x2 = max(x1 + 1, min(img_w, int(round(coords[2]))))
-                y2 = max(y1 + 1, min(img_h, int(round(coords[3]))))
-                if (x2 - x1) >= 6 and (y2 - y1) >= 6:
-                    raw.append(RawDetection(x1=x1, y1=y1, x2=x2, y2=y2, confidence=float(conf)))
 
         after_nested, filtered_nested = suppress_nested_boxes(raw)
         if filter_edge:

@@ -1,0 +1,241 @@
+importScripts("shared/constants.js");
+
+const {
+  STORAGE_KEY_SETTINGS,
+  STORAGE_KEY_HISTORY,
+  MAX_HISTORY_ITEMS,
+  DEFAULT_SETTINGS,
+  mergeSettings,
+} = self.CBT_SHARED;
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const existing = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
+  if (!existing[STORAGE_KEY_SETTINGS]) {
+    await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: DEFAULT_SETTINGS });
+  }
+});
+
+async function getSettings() {
+  const res = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
+  return mergeSettings(res[STORAGE_KEY_SETTINGS]);
+}
+
+async function appendHistory(entry) {
+  try {
+    const res = await chrome.storage.local.get(STORAGE_KEY_HISTORY);
+    const list = Array.isArray(res[STORAGE_KEY_HISTORY]) ? res[STORAGE_KEY_HISTORY] : [];
+    list.unshift(entry);
+    await chrome.storage.local.set({
+      [STORAGE_KEY_HISTORY]: list.slice(0, MAX_HISTORY_ITEMS),
+    });
+  } catch (err) {
+    console.warn("[ComicDL] Failed to save history:", err);
+  }
+}
+
+async function dataUrlToBlob(dataUrl) {
+  const resp = await fetch(dataUrl);
+  return await resp.blob();
+}
+
+async function fetchImageAsBlob(imageUrl, pageUrl) {
+  const headers = {};
+  const resp = await fetch(imageUrl, {
+    method: "GET",
+    credentials: "include",
+    referrer: pageUrl || undefined,
+    headers,
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch source image (HTTP ${resp.status})`);
+  }
+  const blob = await resp.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error("Source image from page is empty.");
+  }
+  return blob;
+}
+
+function guessExtension(mimeType) {
+  if (!mimeType) return "png";
+  if (mimeType.includes("jpeg") || mimeType.includes("jpg")) return "jpg";
+  if (mimeType.includes("webp")) return "webp";
+  return "png";
+}
+
+async function handleApiTranslate(payload) {
+  const settings = mergeSettings(payload.settings || (await getSettings()));
+  const apiBase = settings.apiBaseUrl;
+
+  let imageBlob;
+  if (payload.imageDataUrl) {
+    imageBlob = await dataUrlToBlob(payload.imageDataUrl);
+  } else if (payload.imageUrl) {
+    imageBlob = await fetchImageAsBlob(payload.imageUrl, payload.pageUrl);
+  } else {
+    throw new Error("No image provided for processing.");
+  }
+
+  // If image type isn't standard PNG/JPEG/WEBP (e.g. octet-stream or AVIF fallback), prefer png if converted
+  const ext = guessExtension(imageBlob.type);
+  const fileName = `panel_${Date.now()}.${ext}`;
+
+  const form = new FormData();
+  form.append("file", imageBlob, fileName);
+  form.append("source_lang", settings.sourceLang);
+  form.append("model_id", settings.modelId || "");
+  form.append("conf_threshold", String(settings.confThreshold));
+  form.append("filter_edge_banners", String(Boolean(settings.filterEdgeBanners)));
+
+  let endpoint = `${apiBase}/api/translate`;
+  if (payload.detectOnly) {
+    endpoint = `${apiBase}/api/detect-only`;
+  } else {
+    form.append("target_lang", settings.targetLang);
+    form.append("translator_engine", settings.translatorEngine || "google");
+  }
+
+  let resp;
+  try {
+    resp = await fetch(endpoint, { method: "POST", body: form });
+  } catch (networkErr) {
+    throw new Error(
+      `Cannot reach DL backend (${apiBase}). Make sure FastAPI server is running.`
+    );
+  }
+
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const errJson = await resp.json();
+      if (errJson && errJson.detail) detail = errJson.detail;
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(detail);
+  }
+
+  const data = await resp.json();
+
+  if (!payload.detectOnly && data && data.telemetry) {
+    await appendHistory({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: Date.now(),
+      pageTitle: payload.pageTitle || "Comic Page",
+      pageUrl: payload.pageUrl || "",
+      imageUrl: payload.imageUrl || "",
+      sourceLang: settings.sourceLang,
+      targetLang: settings.targetLang,
+      modelUsed: data.telemetry.model_used || settings.modelId,
+      translatorEngine: data.telemetry.translator_engine || settings.translatorEngine,
+      telemetry: data.telemetry,
+      bubbles: (data.bubbles || []).map((b) => ({
+        id: b.id,
+        confidence: b.confidence,
+        ocr_text: b.ocr_text,
+        translated_text: b.translated_text,
+        skipped: b.skipped,
+      })),
+    });
+  }
+
+  return data;
+}
+
+async function handleHealthCheck(apiBaseUrl, reload = false) {
+  const settings = await getSettings();
+  const base = (apiBaseUrl || settings.apiBaseUrl).replace(/\/+$/, "");
+  const url = reload ? `${base}/api/models/reload` : `${base}/api/health`;
+  const method = reload ? "POST" : "GET";
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const resp = await fetch(url, { method, signal: controller.signal });
+    if (!resp.ok) {
+      throw new Error(`Backend HTTP ${resp.status}`);
+    }
+    return await resp.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleRerender(payload) {
+  const settings = await getSettings();
+  const base = (payload.apiBaseUrl || settings.apiBaseUrl).replace(/\/+$/, "");
+  const resp = await fetch(`${base}/api/rerender`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      inpainted_image_b64: payload.inpainted_image_b64,
+      bubbles: payload.bubbles,
+    }),
+  });
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const err = await resp.json();
+      if (err?.detail) detail = err.detail;
+    } catch {}
+    throw new Error(detail);
+  }
+  return await resp.json();
+}
+
+async function handleDownload(payload) {
+  const url = payload.dataUrl || payload.url;
+  if (!url) throw new Error("No image available to download.");
+  const filename = (payload.filename || `comic_translated_${Date.now()}.png`).replace(
+    /[<>:"/\\|?*]+/g,
+    "_"
+  );
+  const downloadId = await chrome.downloads.download({
+    url,
+    filename,
+    saveAs: false,
+  });
+  return { downloadId, filename };
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  (async () => {
+    try {
+      switch (message?.type) {
+        case "CBT_GET_HEALTH": {
+          const data = await handleHealthCheck(message.apiBaseUrl, false);
+          sendResponse({ ok: true, data });
+          break;
+        }
+        case "CBT_RELOAD_MODELS": {
+          const data = await handleHealthCheck(message.apiBaseUrl, true);
+          sendResponse({ ok: true, data });
+          break;
+        }
+        case "CBT_TRANSLATE_IMAGE": {
+          const data = await handleApiTranslate(message.payload || {});
+          sendResponse({ ok: true, data });
+          break;
+        }
+        case "CBT_RERENDER_IMAGE": {
+          const data = await handleRerender(message.payload || {});
+          sendResponse({ ok: true, data });
+          break;
+        }
+        case "CBT_DOWNLOAD_IMAGE": {
+          const data = await handleDownload(message.payload || {});
+          sendResponse({ ok: true, data });
+          break;
+        }
+        default:
+          sendResponse({ ok: false, error: `Unknown message type: ${message?.type}` });
+      }
+    } catch (err) {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
+  return true; // keep message channel open for async response
+});

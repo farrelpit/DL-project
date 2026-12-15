@@ -1,0 +1,7 @@
+/* Minimal host-page styles; main floating UI is isolated inside Shadow DOM */
+img[data-cbt-translating="true"],
+canvas[data-cbt-translating="true"] {
+  outline: 2px solid rgba(6, 182, 212, 0.75) !important;
+  outline-offset: -2px !important;
+  transition: outline-color 0.2s ease !important;
+}

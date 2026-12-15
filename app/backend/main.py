@@ -7,9 +7,9 @@ import platform
 from importlib import metadata as pkg_metadata
 from typing import List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -18,7 +18,10 @@ from backend.config import (
     FRONTEND_DIST_DIR,
     MAX_CONF_THRESHOLD,
     MAX_IMAGE_BYTES,
+    MAX_IMAGE_PIXELS,
     MAX_IMAGE_SIDE,
+    MAX_WEBTOON_HEIGHT,
+    MAX_WEBTOON_WIDTH,
     MIN_CONF_THRESHOLD,
     MODELS_DIR,
     SAMPLE_GALLERY,
@@ -64,9 +67,20 @@ def _load_uploaded_image(raw_bytes: bytes) -> Image.Image:
             detail=f"Format gambar tidak valid (gunakan JPG, PNG, atau WEBP): {exc}",
         ) from exc
 
-    # Guard against ultra-huge canvases while preserving aspect ratio
-    if max(img.width, img.height) > MAX_IMAGE_SIDE:
-        scale = MAX_IMAGE_SIDE / float(max(img.width, img.height))
+    # Guard against ultra-huge canvases while preserving sharp width on tall webtoon strips
+    is_tall_strip = img.height > int(img.width * 1.8)
+    max_w = MAX_WEBTOON_WIDTH if is_tall_strip else MAX_IMAGE_SIDE
+    max_h = MAX_WEBTOON_HEIGHT if is_tall_strip else MAX_IMAGE_SIDE
+
+    scale = 1.0
+    if img.width > max_w:
+        scale = min(scale, max_w / float(img.width))
+    if img.height > max_h:
+        scale = min(scale, max_h / float(img.height))
+    if (img.width * scale) * (img.height * scale) > MAX_IMAGE_PIXELS:
+        scale = min(scale, (MAX_IMAGE_PIXELS / float(img.width * img.height)) ** 0.5)
+
+    if scale < 1.0:
         new_size = (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
         img = img.resize(new_size, Image.Resampling.LANCZOS)
     return img
@@ -93,6 +107,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_private_network_header(request: Request, call_next):
+    response = await call_next(request)
+    if request.headers.get("access-control-request-private-network") == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 
 @app.get("/api/health", response_model=HealthResponse, tags=["System"])
@@ -224,6 +246,85 @@ def rerender_page(payload: RerenderRequest) -> RerenderResponse:
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Gagal merender ulang gambar: {exc}") from exc
+
+
+@app.get("/demo-reader", response_class=HTMLResponse, include_in_schema=False)
+def serve_demo_reader() -> HTMLResponse:
+    panels_html = "\n".join(
+        f'''
+        <figure class="panel">
+          <figcaption>{s["title"].replace(" — ", " ")} (Source: {s["source_lang"].upper()})</figcaption>
+          <img src="/api/samples/{s["id"]}/image" alt="{s["title"]}" />
+        </figure>
+        '''
+        for s in SAMPLE_GALLERY
+        if (SAMPLES_DIR / s["filename"]).is_file()
+    )
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Comic DL Translator Demo Reader</title>
+  <style>
+    body {{
+      margin: 0;
+      background: #0f1117;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }}
+    .topbar {{
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: rgba(15, 17, 23, 0.92);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid #242936;
+      padding: 12px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+    }}
+    .reader {{
+      max-width: 780px;
+      margin: 24px auto 80px;
+      padding: 0 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }}
+    .panel {{
+      margin: 0;
+      background: #171a22;
+      border: 1px solid #262b38;
+      border-radius: 12px;
+      overflow: hidden;
+    }}
+    .panel figcaption {{
+      padding: 8px 14px;
+      font-size: 12px;
+      color: #94a3b8;
+      border-bottom: 1px solid #262b38;
+    }}
+    .panel img {{
+      display: block;
+      width: 100%;
+      height: auto;
+    }}
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <strong>Comic DL Extension Demo Reader</strong>
+    <span style="color:#94a3b8;">Hover over any comic panel to open the Floating Translator</span>
+  </div>
+  <main class="reader">
+    {panels_html}
+  </main>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
 
 
 # Serve built React frontend (single-server deployment on localhost & HF Spaces)

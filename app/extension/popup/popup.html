@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Comic DL Translator</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Top Bar -->
+      <header class="header">
+        <div class="brand">
+          <img src="../icons/logo.png" alt="Comic DL Logo" class="brand-logo" />
+          <div class="brand-text">
+            <div class="brand-title">Comic DL</div>
+            <div class="brand-sub">Manga Translator</div>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <button class="icon-btn has-tip" id="btn-open-demo" data-tip="Open local Demo Reader" data-tip-pos="bottom">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/>
+              <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>
+            </svg>
+          </button>
+          <button class="icon-btn has-tip" id="btn-rescan-header" data-tip="Refresh backend &amp; models" data-tip-pos="bottom">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/>
+              <path d="M21 3v5h-5"/>
+              <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/>
+              <path d="M8 16H3v5"/>
+            </svg>
+          </button>
+          <div class="status-pill" id="header-status-badge">
+            <span id="header-status-text">CHECKING</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Scrollable Content -->
+      <main class="main">
+        <!-- Site Power Row -->
+        <div class="power-row">
+          <div class="power-left">
+            <div class="power-icon">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2v10"/>
+                <path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>
+              </svg>
+            </div>
+            <div class="power-text">
+              <span id="power-label">Enable on this site</span>
+              <small id="power-host">All sites</small>
+            </div>
+          </div>
+          <button class="switch" id="master-switch" role="switch" aria-checked="true"></button>
+        </div>
+
+        <!-- TAB 1: TRANSLATE -->
+        <section class="tab-panel active" id="tab-translate">
+          <div class="surface-card">
+            <div class="section-title">Translation</div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="sel-model" class="has-tip" data-tip-key="model">Model <span class="info-mark">?</span></label>
+                <div class="select-wrap">
+                  <select id="sel-model" class="select"></select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="sel-engine" class="has-tip" data-tip-key="engine">Engine <span class="info-mark">?</span></label>
+                <div class="select-wrap">
+                  <select id="sel-engine" class="select"></select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="sel-source" class="has-tip" data-tip-key="source">Source <span class="info-mark">?</span></label>
+                <div class="select-wrap">
+                  <select id="sel-source" class="select"></select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="sel-target" class="has-tip" data-tip-key="target">Target <span class="info-mark">?</span></label>
+                <div class="select-wrap">
+                  <select id="sel-target" class="select"></select>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="surface-card">
+            <div class="section-title">Options</div>
+            <div class="pill-grid">
+              <button type="button" class="option-pill has-tip" id="opt-auto" data-tip-key="auto">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>
+                  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>
+                </svg>
+                Auto Translate
+              </button>
+              <button type="button" class="option-pill has-tip" id="opt-edge" data-tip-key="edge">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                </svg>
+                Edge Filter
+              </button>
+              <button type="button" class="option-pill has-tip" id="opt-debug" data-tip-key="debug">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/>
+                </svg>
+                Debug View
+              </button>
+              <button type="button" class="option-pill has-tip" id="opt-toolbar" data-tip-key="toolbar">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect width="18" height="8" x="3" y="8" rx="4"/>
+                </svg>
+                Floating Bar
+              </button>
+            </div>
+          </div>
+
+          <!-- Advanced Options -->
+          <div class="surface-card compact">
+            <button type="button" class="accordion-trigger" id="adv-trigger">
+              <span>Advanced</span>
+              <svg class="chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
+            <div class="accordion-content" id="adv-content">
+              <div class="slider-block">
+                <div class="slider-head">
+                  <span class="has-tip" data-tip-key="conf">Confidence <span class="info-mark">?</span></span>
+                  <span class="mono-val" id="conf-val">0.30</span>
+                </div>
+                <input type="range" id="rng-conf" min="0.15" max="0.85" step="0.05" value="0.30" />
+                <div class="slider-ticks">
+                  <span>0.15 Recall</span>
+                  <span>0.30 Default</span>
+                  <span>0.85 Strict</span>
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div class="field">
+                  <label for="sel-view" class="has-tip" data-tip-key="view">Output View</label>
+                  <div class="select-wrap">
+                    <select id="sel-view" class="select"></select>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="inp-minsize" class="has-tip" data-tip-key="minsize">Min Size (px)</label>
+                  <input id="inp-minsize" class="input mono-input" type="number" min="100" max="800" step="20" value="220" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Page Actions -->
+          <div class="surface-card compact">
+            <button type="button" class="accordion-trigger open" id="actions-trigger">
+              <span>Page Actions</span>
+              <svg class="chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
+            <div class="accordion-content open" id="actions-content">
+              <div class="page-stats" id="page-stats">Scanning active tab...</div>
+              <div class="action-grid">
+                <button type="button" class="btn primary" id="btn-translate-page">Translate Page</button>
+                <button type="button" class="btn" id="btn-detect-page">Detect Only</button>
+              </div>
+              <button type="button" class="btn ghost full" id="btn-restore-page">Restore Originals</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: HISTORY -->
+        <section class="tab-panel" id="tab-history">
+          <div class="history-head">
+            <div class="section-title" style="margin:0;">Recent Panels</div>
+            <button type="button" class="link-btn" id="btn-clear-history">Clear all</button>
+          </div>
+          <div id="history-list" class="history-list"></div>
+        </section>
+
+        <!-- TAB 3: SETTINGS -->
+        <section class="tab-panel" id="tab-settings">
+          <div class="surface-card">
+            <div class="section-title">Backend Server</div>
+            <div class="field">
+              <label for="inp-api-url">FastAPI URL</label>
+              <div class="url-row">
+                <input id="inp-api-url" class="input mono-input" type="url" placeholder="http://127.0.0.1:8000" />
+                <button type="button" class="btn primary" id="btn-save-api">Connect</button>
+              </div>
+            </div>
+
+            <div class="info-table" id="backend-info-card">
+              <div class="info-row"><span>Status</span><strong id="st-status">-</strong></div>
+              <div class="info-row"><span>Device</span><strong id="st-device">-</strong></div>
+              <div class="info-row"><span>Default</span><strong id="st-default">-</strong></div>
+              <div class="info-row"><span>Runtime</span><strong id="st-versions">-</strong></div>
+            </div>
+          </div>
+
+          <div class="surface-card">
+            <div class="section-title">Model Weights</div>
+            <div id="models-info-list" class="models-list"></div>
+          </div>
+
+          <div class="action-grid">
+            <button type="button" class="btn" id="btn-open-studio">Web Studio</button>
+            <button type="button" class="btn danger" id="btn-reset-defaults">Reset</button>
+          </div>
+        </section>
+      </main>
+
+      <!-- Floating Hover Tooltip Layer -->
+      <div class="ui-tooltip" id="ui-tooltip"></div>
+      <div class="popup-toast" id="popup-toast"></div>
+
+      <!-- Bottom Gemini-Style Dock -->
+      <footer class="footer-nav">
+        <button type="button" class="nav-btn active" data-tab="translate">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
+          Translate
+        </button>
+        <button type="button" class="nav-btn" data-tab="history">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          History
+        </button>
+        <button type="button" class="nav-btn" data-tab="settings">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          Settings
+        </button>
+      </footer>
+    </div>
+
+    <script src="../shared/constants.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

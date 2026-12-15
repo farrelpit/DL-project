@@ -35,6 +35,26 @@ _MARIAN_MODELS: Dict[Tuple[str, str], str] = {
 
 _BATCH_DELIMITER = "\n§\n"
 
+_QUOTE_CHARS = "\"'“”‘’「」『』"
+
+
+def _clean_spurious_quotes(src_text: str, tgt_text: str) -> str:
+    """Strip outer quotation marks added by batch MT when the source bubble had no quotes."""
+    src = (src_text or "").strip()
+    tgt = (tgt_text or "").strip()
+    if not tgt:
+        return tgt
+    src_has_quotes = (src[0] in _QUOTE_CHARS or src[-1] in _QUOTE_CHARS) if src else False
+    if src_has_quotes:
+        return tgt
+    while len(tgt) >= 2 and (
+        (tgt[0] == '"' and tgt[-1] == '"')
+        or (tgt[0] == "“" and tgt[-1] == "”")
+        or (tgt[0] == "'" and tgt[-1] == "'")
+    ):
+        tgt = tgt[1:-1].strip()
+    return tgt
+
 
 class TranslationError(RuntimeError):
     """Raised when translation backend fails."""
@@ -228,8 +248,9 @@ class TranslatorService:
                 translated_list = self._translate_google_batch(uncached_texts, source_lang, target_lang)
 
             for b, src_txt, tgt_txt in zip(uncached_bubbles, uncached_texts, translated_list):
-                b.translated_text = tgt_txt
-                self._cache[(engine, source_lang, target_lang, src_txt)] = tgt_txt
+                cleaned_tgt = _clean_spurious_quotes(src_txt, tgt_txt)
+                b.translated_text = cleaned_tgt
+                self._cache[(engine, source_lang, target_lang, src_txt)] = cleaned_tgt
 
         translate_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return translate_ms, cache_hits

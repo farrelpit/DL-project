@@ -16,9 +16,11 @@ from backend.schemas import BubbleResult, RerenderBubbleInput
 def resolve_font_path() -> Optional[Path]:
     """Find bundled comic font first, then clean cross-platform bold fallbacks."""
     candidates = [
-        FONTS_DIR / "ComicNeue-Bold.ttf",
-        FONTS_DIR / "NotoSans-Bold.ttf",
+        FONTS_DIR / "BalsamiqSans-Bold.ttf",
+        FONTS_DIR / "ComicRelief-Bold.ttf",
         FONTS_DIR / "AnimeAce.ttf",
+        FONTS_DIR / "NotoSans-Bold.ttf",
+        FONTS_DIR / "ComicNeue-Bold.ttf",
     ]
     if FONTS_DIR.exists():
         for extra in sorted(FONTS_DIR.glob("*.ttf")):
@@ -88,6 +90,7 @@ def wrap_text_to_width(
     text: str,
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
     max_width: float,
+    allow_word_break: bool = False,
 ) -> List[str]:
     """Pixel-accurate word wrapping using actual rendered glyph widths."""
     lines: List[str] = []
@@ -106,9 +109,13 @@ def wrap_text_to_width(
                 if current_line:
                     lines.append(current_line)
                     current_line = ""
-                broken = _break_long_word(word, font, max_width)
-                lines.extend(broken[:-1])
-                current_line = broken[-1] if broken else ""
+                if allow_word_break:
+                    broken = _break_long_word(word, font, max_width)
+                    lines.extend(broken[:-1])
+                    current_line = broken[-1] if broken else ""
+                else:
+                    # Keep the word intact so _layout_fits rejects oversized fonts
+                    lines.append(word)
                 continue
 
             candidate = word if not current_line else f"{current_line} {word}"
@@ -131,10 +138,11 @@ def _layout_fits(
     size: int,
     safe_w: int,
     safe_h: int,
-    line_spacing: float = 1.18,
+    line_spacing: float = 1.12,
+    allow_word_break: bool = False,
 ) -> Tuple[bool, List[str], int]:
     font = _get_font(font_path_str, size)
-    lines = wrap_text_to_width(text, font, max_width=float(safe_w))
+    lines = wrap_text_to_width(text, font, max_width=float(safe_w), allow_word_break=allow_word_break)
     if not lines:
         return True, [], 0
 
@@ -156,7 +164,8 @@ def find_optimal_font_layout(
 ) -> Tuple[int, List[str], int]:
     """Binary-search largest font size in [10, min(42, 0.45*box_h)] that fits the safe zone.
 
-    Falls back cleanly down to 8px with tighter line spacing (1.08x) on very small bubbles.
+    Keeps whole words intact during binary search; only falls back to tighter sizes (9px/8px)
+    or mid-word breaking if a word is physically wider than safe_w even at 8px.
     """
     min_px = 10
     max_px = max(min_px, min(42, int(box_h * 0.45)))
@@ -168,7 +177,9 @@ def find_optimal_font_layout(
 
     while lo <= hi:
         mid = (lo + hi) // 2
-        fits, lines, line_h = _layout_fits(text, font_path_str, mid, safe_w, safe_h, line_spacing=1.18)
+        fits, lines, line_h = _layout_fits(
+            text, font_path_str, mid, safe_w, safe_h, line_spacing=1.12, allow_word_break=False
+        )
         if fits:
             best_size = mid
             best_lines = lines
@@ -180,13 +191,18 @@ def find_optimal_font_layout(
     if best_size is not None:
         return best_size, best_lines, best_line_h
 
-    # Tight fallback down to 8px for cramped bubbles with long Indonesian translations
+    # Tight fallback down to 8px keeping words whole first
     for size in (9, 8):
-        fits, lines, line_h = _layout_fits(text, font_path_str, size, safe_w, safe_h, line_spacing=1.08)
-        if fits or size == 8:
+        fits, lines, line_h = _layout_fits(
+            text, font_path_str, size, safe_w, safe_h, line_spacing=1.08, allow_word_break=False
+        )
+        if fits:
             return size, lines, line_h
 
-    _, lines, line_h = _layout_fits(text, font_path_str, 8, safe_w, safe_h, line_spacing=1.08)
+    # Last-resort fallback: allow breaking ultra-long words only at 8px
+    _, lines, line_h = _layout_fits(
+        text, font_path_str, 8, safe_w, safe_h, line_spacing=1.08, allow_word_break=True
+    )
     return 8, lines, line_h
 
 

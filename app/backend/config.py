@@ -190,6 +190,9 @@ SAMPLE_GALLERY: List[Dict[str, str]] = [
     },
 ]
 
-# Upload limits
-MAX_IMAGE_BYTES: int = 20 * 1024 * 1024  # 20 MB
+# Upload limits (supports ultra-tall webtoon strips without crushing text width)
+MAX_IMAGE_BYTES: int = 40 * 1024 * 1024  # 40 MB
 MAX_IMAGE_SIDE: int = 4096
+MAX_WEBTOON_WIDTH: int = 2560
+MAX_WEBTOON_HEIGHT: int = 32768
+MAX_IMAGE_PIXELS: int = 36_000_000
