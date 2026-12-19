@@ -1167,11 +1167,16 @@ class OCRService:
             bubble = bubbles[idx]
             if idx in cached_texts and is_meaningful_text(cached_texts[idx]):
                 raw_text = cached_texts[idx]
-                page_boxes = cached_boxes.get(idx, [])
+                keep_ja_boxes = _is_dark_crop(meta.crop) or _is_colored_white_text_crop(meta.crop)
+                page_boxes = cached_boxes.get(idx, []) if (engine_key != "ja" or keep_ja_boxes) else []
                 ocr_conf = cached_confs.get(idx)
             elif engine_key == "ja":
-                raw_text = self._run_manga_ocr_crop(meta.crop, is_dark=_is_dark_crop(meta.crop))
-                page_boxes = cached_boxes.get(idx, [])
+                is_dark_ja = _is_dark_crop(meta.crop)
+                raw_text = self._run_manga_ocr_crop(meta.crop, is_dark=is_dark_ja)
+                # For light Japanese manga bubbles, match explicit 'ja' mode (empty ocr_boxes) so
+                # full-interior inpainting also removes small vertical furigana missed by CRAFT probes.
+                keep_ja_boxes = is_dark_ja or _is_colored_white_text_crop(meta.crop)
+                page_boxes = cached_boxes.get(idx, []) if keep_ja_boxes else []
                 ocr_conf = None
             else:
                 siblings = [b.bbox for j, b in enumerate(bubbles) if j != idx] + extra_list

@@ -248,7 +248,6 @@
         const dt = new Date(item.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
         const t = item.telemetry || {};
         const bubblesHtml = (item.bubbles || [])
-          .slice(0, 4)
           .map(
             (b) => `
             <div class="bubble-line">
@@ -258,6 +257,13 @@
           `
           )
           .join("");
+
+        const seamChip = item.seamStitched
+          ? `<span class="history-tag seam">SEAM</span>`
+          : "";
+        const imgTag = item.imageLabel
+          ? `<span class="history-tag">${escapeHtml(item.imageLabel)}</span>`
+          : "";
 
         const srcLabel =
           item.sourceLang === "auto" && item.detectedSourceLang
@@ -291,7 +297,10 @@
 
         return `
           <div class="history-card">
-            <div class="history-title">${escapeHtml(item.pageTitle || "Comic Page")}</div>
+            <div class="history-title-row">
+              <div class="history-title">${escapeHtml(item.pageTitle || "Comic Page")}</div>
+              ${imgTag}${seamChip}
+            </div>
             <div class="history-meta">
               <span>${dt}</span>
               <span>${srcLabel} -> ${(item.targetLang || "").toUpperCase()}</span>
@@ -470,6 +479,13 @@
       els.pageStats.textContent = "Open any comic site or click the Demo Reader icon above.";
     }
   }
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (changes[STORAGE_KEY_HISTORY]) {
+      renderHistory();
+    }
+  });
 
   init();
 })();

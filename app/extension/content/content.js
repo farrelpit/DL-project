@@ -1199,6 +1199,7 @@
           st.inpaintedB64 = null;
           st.bubbles = [];
           st.telemetry = null;
+          st.historyId = null;
           st.error = null;
           st.runId = (st.runId || 0) + 1;
           STITCHED_SEAMS.delete(el);
@@ -1222,6 +1223,7 @@
         inpaintedB64: null,
         bubbles: [],
         telemetry: null,
+        historyId: null,
         error: null,
         runId: 0,
         lastDetectOnly: false,
@@ -1585,6 +1587,28 @@
     }
   }
 
+  async function syncPanelHistory(st, extra = {}) {
+    if (!st || !st.historyId) return;
+    try {
+      await sendBg("CBT_UPDATE_HISTORY_ENTRY", {
+        historyId: st.historyId,
+        detectedSourceLang: st.telemetry?.detected_source_lang || null,
+        telemetry: st.telemetry || null,
+        bubbles: (st.bubbles || []).map((b) => ({
+          id: b.id,
+          confidence: b.confidence,
+          ocr_confidence: b.ocr_confidence ?? null,
+          ocr_text: b.ocr_text,
+          translated_text: b.translated_text,
+          skipped: b.skipped,
+        })),
+        ...extra,
+      });
+    } catch {
+      // Best-effort history sync; never interrupt visible panel rendering
+    }
+  }
+
   function extractReliablePanelLangHint(st, side) {
     const lang = st?.telemetry?.detected_source_lang;
     if (!lang || !["ja", "ko", "zh", "en"].includes(lang)) return null;
@@ -1767,6 +1791,12 @@
         botAdded.length > 0,
         res.detected_source_lang
       );
+      if (!detectOnly) {
+        await Promise.all([
+          syncPanelHistory(stTop, { seamStitched: true }),
+          syncPanelHistory(stBot, { seamStitched: true }),
+        ]);
+      }
 
       if (stTop.viewMode !== "original") {
         applyPanelDisplay(topEl, stTop.viewMode);
@@ -1855,6 +1885,7 @@
         st.debugB64 = res.debug_image_b64;
         st.bubbles = res.bubbles || [];
         st.telemetry = res.telemetry;
+        st.historyId = res._historyId || null;
         st.status = "done";
         st.lastDetectOnly = false;
         st.runId = (st.runId || 0) + 1;

@@ -594,13 +594,44 @@ input[type="range"] {
   word-break: break-word;
 }
 
+.history-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .history-title {
+  flex: 1;
+  min-width: 0;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.history-tag {
+  flex-shrink: 0;
+  max-width: 120px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--outline);
+  font-family: "Fira Code", ui-monospace, monospace;
+  font-size: 9.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-tag.seam {
+  background: rgba(167, 243, 208, 0.12);
+  border-color: rgba(167, 243, 208, 0.28);
+  color: #a7f3d0;
+  font-weight: 600;
 }
 
 .history-meta {
@@ -615,10 +646,15 @@ input[type="range"] {
 .bubble-preview {
   border-top: 1px solid var(--outline);
   padding-top: 6px;
+  padding-right: 4px;
+  max-height: 220px;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 5px;
   font-size: 11px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
 }
 
 .bubble-line {

@@ -53,6 +53,18 @@ async function getSettings() {
   return merged;
 }
 
+function extractImageLabel(imageUrl) {
+  if (!imageUrl || typeof imageUrl !== "string" || imageUrl.startsWith("data:")) return "";
+  try {
+    const u = new URL(imageUrl);
+    const seg = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "");
+    if (!seg) return "";
+    return seg.length > 36 ? `${seg.slice(0, 22)}...${seg.slice(-11)}` : seg;
+  } catch {
+    return "";
+  }
+}
+
 async function appendHistory(entry) {
   try {
     const res = await chrome.storage.local.get(STORAGE_KEY_HISTORY);
@@ -63,6 +75,31 @@ async function appendHistory(entry) {
     });
   } catch (err) {
     console.warn("[ComicDL] Failed to save history:", err);
+  }
+}
+
+async function updateHistoryEntry(historyId, patch) {
+  if (!historyId) return false;
+  try {
+    const res = await chrome.storage.local.get(STORAGE_KEY_HISTORY);
+    const list = Array.isArray(res[STORAGE_KEY_HISTORY]) ? res[STORAGE_KEY_HISTORY] : [];
+    const idx = list.findIndex((item) => item && item.id === historyId);
+    if (idx === -1) return false;
+    const prev = list[idx];
+    const nextTelemetry = patch.telemetry
+      ? Object.assign({}, prev.telemetry || {}, patch.telemetry)
+      : prev.telemetry;
+    list[idx] = Object.assign({}, prev, {
+      ...(Array.isArray(patch.bubbles) ? { bubbles: patch.bubbles } : {}),
+      ...(nextTelemetry ? { telemetry: nextTelemetry } : {}),
+      ...(patch.detectedSourceLang ? { detectedSourceLang: patch.detectedSourceLang } : {}),
+      ...(patch.seamStitched !== undefined ? { seamStitched: Boolean(patch.seamStitched) } : {}),
+    });
+    await chrome.storage.local.set({ [STORAGE_KEY_HISTORY]: list });
+    return true;
+  } catch (err) {
+    console.warn("[ComicDL] Failed to update history entry:", err);
+    return false;
   }
 }
 
@@ -158,18 +195,21 @@ async function handleApiTranslate(payload) {
     const data = await resp.json();
 
     if (!payload.detectOnly && data && data.telemetry) {
+      const historyId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       await appendHistory({
-        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        id: historyId,
         timestamp: Date.now(),
         pageTitle: payload.pageTitle || "Comic Page",
         pageUrl: payload.pageUrl || "",
         imageUrl: payload.imageUrl || "",
+        imageLabel: extractImageLabel(payload.imageUrl),
         sourceLang: settings.sourceLang,
         detectedSourceLang: data.telemetry.detected_source_lang || null,
         targetLang: settings.targetLang,
         modelUsed: data.telemetry.model_used || settings.modelId,
         translatorEngine: data.telemetry.translator_engine || settings.translatorEngine,
         telemetry: data.telemetry,
+        seamStitched: false,
         bubbles: (data.bubbles || []).map((b) => ({
           id: b.id,
           confidence: b.confidence,
@@ -179,6 +219,7 @@ async function handleApiTranslate(payload) {
           skipped: b.skipped,
         })),
       });
+      data._historyId = historyId;
     }
 
     return data;
@@ -333,6 +374,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         case "CBT_TRANSLATE_SEAM": {
           const data = await handleApiTranslateSeam(message.payload || {});
           sendResponse({ ok: true, data });
+          break;
+        }
+        case "CBT_UPDATE_HISTORY_ENTRY": {
+          const p = message.payload || {};
+          const updated = await updateHistoryEntry(p.historyId, p);
+          sendResponse({ ok: true, data: { updated } });
           break;
         }
         case "CBT_RERENDER_IMAGE": {
