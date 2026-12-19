@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -58,6 +58,25 @@ class RawDetection:
     @property
     def y_center(self) -> float:
         return (self.y1 + self.y2) / 2.0
+
+
+@dataclass
+class _TileCandidate:
+    det: RawDetection
+    tile_idx: int
+    clipped_top: bool = False
+    clipped_bottom: bool = False
+    clipped_left: bool = False
+    clipped_right: bool = False
+    tile_indices: Set[int] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        if not self.tile_indices:
+            self.tile_indices = {self.tile_idx}
+
+    @property
+    def clipped_seam(self) -> bool:
+        return self.clipped_top or self.clipped_bottom or self.clipped_left or self.clipped_right
 
 
 @dataclass
@@ -665,31 +684,153 @@ class DetectorService:
         return [(0, 0, img_w, img_h)]
 
     @staticmethod
+    def _union_tile_candidates(entry: _TileCandidate, cand: _TileCandidate) -> _TileCandidate:
+        a, b = entry.det, cand.det
+        nx1 = min(a.x1, b.x1)
+        ny1 = min(a.y1, b.y1)
+        nx2 = max(a.x2, b.x2)
+        ny2 = max(a.y2, b.y2)
+
+        def _outer_clipped(val_a: int, clip_a: bool, val_b: int, clip_b: bool, take_min: bool) -> bool:
+            if val_a == val_b:
+                return clip_a and clip_b
+            if take_min:
+                return clip_a if val_a < val_b else clip_b
+            return clip_a if val_a > val_b else clip_b
+
+        return _TileCandidate(
+            det=RawDetection(x1=nx1, y1=ny1, x2=nx2, y2=ny2, confidence=max(a.confidence, b.confidence)),
+            tile_idx=entry.tile_idx,
+            clipped_top=_outer_clipped(a.y1, entry.clipped_top, b.y1, cand.clipped_top, take_min=True),
+            clipped_bottom=_outer_clipped(a.y2, entry.clipped_bottom, b.y2, cand.clipped_bottom, take_min=False),
+            clipped_left=_outer_clipped(a.x1, entry.clipped_left, b.x1, cand.clipped_left, take_min=True),
+            clipped_right=_outer_clipped(a.x2, entry.clipped_right, b.x2, cand.clipped_right, take_min=False),
+            tile_indices=entry.tile_indices | cand.tile_indices,
+        )
+
+    @staticmethod
+    def _extends_on_unclipped_side(base: _TileCandidate, extra: _TileCandidate) -> bool:
+        tol_y = max(18, int(base.det.height * 0.15))
+        tol_x = max(18, int(base.det.width * 0.15))
+        return (
+            ((not extra.clipped_top) and (extra.det.y1 < base.det.y1 - tol_y))
+            or ((not extra.clipped_bottom) and (extra.det.y2 > base.det.y2 + tol_y))
+            or ((not extra.clipped_left) and (extra.det.x1 < base.det.x1 - tol_x))
+            or ((not extra.clipped_right) and (extra.det.x2 > base.det.x2 + tol_x))
+        )
+
+    @classmethod
     def _merge_tile_detections(
-        candidates: List[Tuple[RawDetection, bool]],
+        cls,
+        candidates: List[_TileCandidate],
         iou_threshold: float = 0.42,
     ) -> List[RawDetection]:
-        """Merge detections across overlapping tiles, preferring unclipped full bubbles."""
+        """Merge detections across overlapping tiles, reconciling seam-clipped split bubbles."""
         if not candidates:
             return []
-        # Prefer unclipped boxes over seam-clipped boxes, then higher confidence
-        ordered = sorted(candidates, key=lambda item: (not item[1], item[0].confidence), reverse=True)
-        kept: List[RawDetection] = []
-        for cand, _ in ordered:
-            cand_area = max(cand.area, 1.0)
-            duplicate = False
-            for existing in kept:
-                inter = _intersection_area(existing, cand)
+
+        # Prefer unclipped full detections over seam-clipped fragments, then higher confidence
+        ordered = sorted(
+            candidates,
+            key=lambda item: (not item.clipped_seam, item.det.confidence),
+            reverse=True,
+        )
+        kept: List[_TileCandidate] = []
+        seam_tol = 6
+
+        for cand in ordered:
+            matched = False
+            for idx, entry in enumerate(kept):
+                # Never merge two distinct detections that came from the same tile
+                if entry.tile_indices & cand.tile_indices:
+                    continue
+
+                a, b = entry.det, cand.det
+                inter = _intersection_area(a, b)
                 if inter <= 0.0:
                     continue
-                union = max(existing.area + cand_area - inter, 1.0)
-                iou = inter / union
+
+                area_a = max(a.area, 1.0)
+                area_b = max(b.area, 1.0)
+                union_area = max(area_a + area_b - inter, 1.0)
+                iou = inter / union_area
+                ios_a = inter / area_a
+                ios_b = inter / area_b
+                ios_min = max(ios_a, ios_b)
+
+                x_ov = max(0, min(a.x2, b.x2) - max(a.x1, b.x1)) / float(max(min(a.width, b.width), 1))
+                y_ov = max(0, min(a.y2, b.y2) - max(a.y1, b.y1)) / float(max(min(a.height, b.height), 1))
+                bbox_union_area = float(
+                    (max(a.x2, b.x2) - min(a.x1, b.x1)) * (max(a.y2, b.y2) - min(a.y1, b.y1))
+                )
+
+                # 1. Standard cross-tile overlap duplicate (IoU >= threshold)
                 if iou >= iou_threshold:
-                    duplicate = True
+                    if (
+                        (not cand.clipped_seam and ios_a >= 0.80 and area_b > area_a * 1.15)
+                        or (
+                            (cand.clipped_seam or entry.clipped_seam)
+                            and cls._extends_on_unclipped_side(entry, cand)
+                            and (x_ov >= 0.65 or y_ov >= 0.65)
+                        )
+                    ):
+                        kept[idx] = cls._union_tile_candidates(entry, cand)
+                    else:
+                        entry.tile_indices |= cand.tile_indices
+                    matched = True
                     break
-            if not duplicate:
+
+                # 2. Seam-clipped fragment split across adjacent overlapping tiles
+                if entry.clipped_seam or cand.clipped_seam:
+                    # Pure clipped subset inside an already-unclipped full bubble -> drop fragment
+                    if cand.clipped_seam and (not entry.clipped_seam) and ios_b >= 0.65 and not cls._extends_on_unclipped_side(entry, cand):
+                        entry.tile_indices |= cand.tile_indices
+                        matched = True
+                        break
+
+                    vert_seam_crossed = (
+                        (cand.clipped_top and a.y1 < b.y1 + seam_tol <= a.y2)
+                        or (cand.clipped_bottom and a.y1 <= b.y2 - seam_tol < a.y2)
+                        or (entry.clipped_top and b.y1 < a.y1 + seam_tol <= b.y2)
+                        or (entry.clipped_bottom and b.y1 <= a.y2 - seam_tol < b.y2)
+                    )
+                    horiz_seam_crossed = (
+                        (cand.clipped_left and a.x1 < b.x1 + seam_tol <= a.x2)
+                        or (cand.clipped_right and a.x1 <= b.x2 - seam_tol < a.x2)
+                        or (entry.clipped_left and b.x1 < a.x1 + seam_tol <= b.x2)
+                        or (entry.clipped_right and b.x1 <= a.x2 - seam_tol < b.x2)
+                    )
+
+                    is_seam_split = (
+                        (vert_seam_crossed and x_ov >= 0.60 and (ios_min >= 0.35 or y_ov >= 0.35))
+                        or (horiz_seam_crossed and y_ov >= 0.60 and (ios_min >= 0.35 or x_ov >= 0.35))
+                    )
+                    if is_seam_split and bbox_union_area <= 2.4 * max(area_a, area_b):
+                        if cand.clipped_seam and (not entry.clipped_seam) and ios_b >= 0.75 and not cls._extends_on_unclipped_side(entry, cand):
+                            entry.tile_indices |= cand.tile_indices
+                        else:
+                            kept[idx] = cls._union_tile_candidates(entry, cand)
+                        matched = True
+                        break
+
+                # 3. Heavy cross-tile partial overlap (e.g., borderless dark bubble truncated in one tile)
+                if (
+                    ios_min >= 0.65
+                    and x_ov >= 0.70
+                    and y_ov >= 0.60
+                    and bbox_union_area <= 2.0 * max(area_a, area_b)
+                ):
+                    if ios_b >= 0.80 and not cls._extends_on_unclipped_side(entry, cand):
+                        entry.tile_indices |= cand.tile_indices
+                    else:
+                        kept[idx] = cls._union_tile_candidates(entry, cand)
+                    matched = True
+                    break
+
+            if not matched:
                 kept.append(cand)
-        return kept
+
+        return [item.det for item in kept]
 
     def _run_yolo_tiles(
         self,
@@ -723,8 +864,9 @@ class DetectorService:
                         raw.append(RawDetection(x1=x1, y1=y1, x2=x2, y2=y2, confidence=float(conf)))
             return raw
 
-        candidates: List[Tuple[RawDetection, bool]] = []
+        candidates: List[_TileCandidate] = []
         batch_size = 8
+        seam_px = 4.0
         for start in range(0, len(windows), batch_size):
             chunk_win = windows[start : start + batch_size]
             crops = [rgb.crop(win) for win in chunk_win]
@@ -736,28 +878,31 @@ class DetectorService:
                 device=device,
                 verbose=False,
             )
-            for (wx1, wy1, wx2, wy2), res in zip(chunk_win, results):
+            for offset, ((wx1, wy1, wx2, wy2), res) in enumerate(zip(chunk_win, results)):
+                tile_idx = start + offset
                 if res.boxes is None or len(res.boxes) == 0:
                     continue
                 tile_w = wx2 - wx1
                 tile_h = wy2 - wy1
                 for coords, conf in zip(res.boxes.xyxy.cpu().tolist(), res.boxes.conf.cpu().tolist()):
                     lx1, ly1, lx2, ly2 = coords
-                    clipped_seam = (
-                        (wy1 > 0 and ly1 <= 3.0)
-                        or (wy2 < img_h and ly2 >= tile_h - 3.0)
-                        or (wx1 > 0 and lx1 <= 3.0)
-                        or (wx2 < img_w and lx2 >= tile_w - 3.0)
-                    )
+                    clipped_top = wy1 > 0 and ly1 <= seam_px
+                    clipped_bottom = wy2 < img_h and ly2 >= tile_h - seam_px
+                    clipped_left = wx1 > 0 and lx1 <= seam_px
+                    clipped_right = wx2 < img_w and lx2 >= tile_w - seam_px
                     gx1 = max(0, min(img_w - 1, int(round(wx1 + lx1))))
                     gy1 = max(0, min(img_h - 1, int(round(wy1 + ly1))))
                     gx2 = max(gx1 + 1, min(img_w, int(round(wx1 + lx2))))
                     gy2 = max(gy1 + 1, min(img_h, int(round(wy1 + ly2))))
                     if (gx2 - gx1) >= 6 and (gy2 - gy1) >= 6:
                         candidates.append(
-                            (
-                                RawDetection(x1=gx1, y1=gy1, x2=gx2, y2=gy2, confidence=float(conf)),
-                                clipped_seam,
+                            _TileCandidate(
+                                det=RawDetection(x1=gx1, y1=gy1, x2=gx2, y2=gy2, confidence=float(conf)),
+                                tile_idx=tile_idx,
+                                clipped_top=clipped_top,
+                                clipped_bottom=clipped_bottom,
+                                clipped_left=clipped_left,
+                                clipped_right=clipped_right,
                             )
                         )
 

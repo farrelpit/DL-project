@@ -19,7 +19,9 @@ from backend.config import SAMPLES_DIR
 from backend.main import app
 from backend.schemas import BubbleResult
 from backend.services.detector import (
+    DetectorService,
     RawDetection,
+    _TileCandidate,
     draw_debug_overlay,
     filter_edge_banners,
     reorder_bubbles_reading_order,
@@ -57,7 +59,26 @@ def test_detector_postprocessing() -> None:
 
     ltr = sort_reading_order([bl, tl, br, tr], source_lang="en")
     assert [b.x1 for b in ltr] == [65, 500, 70, 420], f"LTR order mismatch: {[b.x1 for b in ltr]}"
-    print("[PASS] Detector post-processing (nested IoS, edge-banner filter, RTL/LTR reading order)")
+
+    # 4. Cross-tile seam-split reconciliation (merges split fragments, keeps distinct adjacent bubbles)
+    split_top = _TileCandidate(det=RawDetection(319, 614, 684, 773, 0.69), tile_idx=0)
+    split_bot = _TileCandidate(det=RawDetection(290, 668, 690, 886, 0.68), tile_idx=1, clipped_top=True)
+    merged = DetectorService._merge_tile_detections([split_top, split_bot])
+    assert len(merged) == 1, f"Expected 1 merged dark bubble, got {merged}"
+    assert (merged[0].x1, merged[0].y1, merged[0].x2, merged[0].y2) == (290, 614, 690, 886), merged
+
+    # Clipped subset inside unclipped full box -> drop clipped slice without bloating
+    full_box = _TileCandidate(det=RawDetection(100, 700, 350, 1000, 0.90), tile_idx=1)
+    clipped_slice = _TileCandidate(det=RawDetection(96, 700, 352, 800, 0.85), tile_idx=0, clipped_bottom=True)
+    deduped = DetectorService._merge_tile_detections([full_box, clipped_slice])
+    assert len(deduped) == 1 and (deduped[0].x1, deduped[0].y1, deduped[0].x2, deduped[0].y2) == (100, 700, 350, 1000), deduped
+
+    # Two distinct stacked bubbles in the same tile -> must NOT merge
+    b_upper = _TileCandidate(det=RawDetection(100, 400, 340, 560, 0.92), tile_idx=0)
+    b_lower = _TileCandidate(det=RawDetection(110, 545, 350, 710, 0.91), tile_idx=0)
+    distinct = DetectorService._merge_tile_detections([b_upper, b_lower])
+    assert len(distinct) == 2, f"Distinct same-tile bubbles should never merge: {distinct}"
+    print("[PASS] Detector post-processing (nested IoS, edge-banner, RTL/LTR, cross-tile seam merge)")
 
 
 def test_ocr_helpers() -> None:
