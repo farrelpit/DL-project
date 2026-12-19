@@ -63,6 +63,7 @@ Buka di browser:
 | `GET /api/samples` | Daftar 3 halaman sampel bawaan (Manga JP, Manhwa KR, Western Comic EN) |
 | `POST /api/detect-only` | Deteksi bubble cepat (termasuk *tiled detection* untuk webtoon panjang) + debug overlay |
 | `POST /api/translate` | Pipeline lengkap end-to-end (`source_lang=auto/ja/ko/zh/en`) + telemetri tahap, RAM, & *Detect/OCR confidence* |
+| `POST /api/translate-seam` | *Vertical Seam Stitching* otomatis untuk *speech bubble* yang terpotong di batas 2 gambar webtoon berurutan |
 | `POST /api/rerender` | Re-render instan (`< 90 ms`) setelah user mengedit teks di Bubble Inspector |
 | `GET /demo-reader` | Halaman pembaca demo lokal untuk menguji *Floating Toolbar* Browser Extension |
 

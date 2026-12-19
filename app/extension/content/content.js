@@ -24,7 +24,9 @@
   } = globalThis.CBT_SHARED;
 
   const HOST_NAME = location.hostname || "local";
-  const PANEL_STATE = new WeakMap(); // Element -> { originalSrc, originalSrcset, originalCanvasDataUrl, translatedB64, debugB64, inpaintedB64, bubbles, telemetry, viewMode, status, error }
+  const PANEL_STATE = new WeakMap(); // Element -> { originalSrc, originalSrcset, originalCanvasDataUrl, translatedB64, debugB64, inpaintedB64, bubbles, telemetry, viewMode, status, error, runId, lastDetectOnly }
+  const STITCHED_SEAMS = new WeakMap(); // topEl -> { botEl, signature }
+  const ACTIVE_SEAM_PANELS = new WeakSet();
   const PANEL_LIST = new Set();
 
   let settings = mergeSettings(null);
@@ -1190,6 +1192,7 @@
           st.originalSrc = current;
           st.originalSrcAttr = el.getAttribute("src");
           st.originalSrcset = el.getAttribute("srcset");
+          st.originalBlobDataUrl = null;
           st.status = "idle";
           st.translatedB64 = null;
           st.debugB64 = null;
@@ -1197,6 +1200,8 @@
           st.bubbles = [];
           st.telemetry = null;
           st.error = null;
+          st.runId = (st.runId || 0) + 1;
+          STITCHED_SEAMS.delete(el);
         }
       }
       return;
@@ -1211,12 +1216,15 @@
         originalSrcAttr: el.tagName === "IMG" ? el.getAttribute("src") : null,
         originalSrcset: el.tagName === "IMG" ? el.getAttribute("srcset") : null,
         originalCanvasDataUrl: null,
+        originalBlobDataUrl: null,
         translatedB64: null,
         debugB64: null,
         inpaintedB64: null,
         bubbles: [],
         telemetry: null,
         error: null,
+        runId: 0,
+        lastDetectOnly: false,
       });
     }
     intersectionObserver.observe(el);
@@ -1458,14 +1466,281 @@
       return { imageDataUrl: src };
     }
     if (src.startsWith("blob:")) {
-      // Convert blob URL inside page context
-      const c = document.createElement("canvas");
-      c.width = el.naturalWidth || el.width;
-      c.height = el.naturalHeight || el.height;
-      c.getContext("2d").drawImage(el, 0, 0);
-      return { imageDataUrl: c.toDataURL("image/png") };
+      // Cache original blob bitmap once before translated PNG replaces el.src (needed for seam stitching)
+      if (!st.originalBlobDataUrl) {
+        const c = document.createElement("canvas");
+        c.width = el.naturalWidth || el.width;
+        c.height = el.naturalHeight || el.height;
+        c.getContext("2d").drawImage(el, 0, 0);
+        st.originalBlobDataUrl = c.toDataURL("image/png");
+      }
+      return { imageDataUrl: st.originalBlobDataUrl };
     }
     return { imageUrl: src };
+  }
+
+  function loadDataUriImage(dataUri) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("Failed to decode image data URI for seam patch."));
+      img.src = dataUri;
+    });
+  }
+
+  async function applySeamPatchesToDataUri(baseDataUri, patches, fieldName, expectedW, expectedH) {
+    if (!baseDataUri || !Array.isArray(patches) || !patches.length) return baseDataUri;
+    const valid = patches.filter((p) => p && p[fieldName] && Array.isArray(p.bbox) && p.bbox.length === 4);
+    if (!valid.length) return baseDataUri;
+
+    const baseImg = await loadDataUriImage(baseDataUri);
+    const canvas = document.createElement("canvas");
+    canvas.width = baseImg.naturalWidth || baseImg.width;
+    canvas.height = baseImg.naturalHeight || baseImg.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return baseDataUri;
+
+    ctx.drawImage(baseImg, 0, 0, canvas.width, canvas.height);
+    const sx = expectedW > 0 ? canvas.width / expectedW : 1;
+    const sy = expectedH > 0 ? canvas.height / expectedH : 1;
+
+    for (const patch of valid) {
+      const patchImg = await loadDataUriImage(patch[fieldName]);
+      const [x1, y1, x2, y2] = patch.bbox;
+      const dx = Math.round(x1 * sx);
+      const dy = Math.round(y1 * sy);
+      const dw = Math.max(1, Math.round((x2 - x1) * sx));
+      const dh = Math.max(1, Math.round((y2 - y1) * sy));
+      ctx.drawImage(patchImg, dx, dy, dw, dh);
+    }
+    return canvas.toDataURL("image/png");
+  }
+
+  function findAdjacentSeamNeighbors(el) {
+    if (!el || !el.isConnected) return { prevEl: null, nextEl: null };
+    const r = el.getBoundingClientRect();
+    if (r.width < 120 || r.height < 120) return { prevEl: null, nextEl: null };
+
+    let prevEl = null;
+    let bestPrevDist = Infinity;
+    let nextEl = null;
+    let bestNextDist = Infinity;
+
+    for (const other of Array.from(PANEL_LIST)) {
+      if (other === el || !other.isConnected) continue;
+      const or = other.getBoundingClientRect();
+      if (or.width < 120 || or.height < 120) continue;
+
+      // Require strong horizontal alignment (typical seamless long-strip webtoon column)
+      const hOverlap = Math.min(r.right, or.right) - Math.max(r.left, or.left);
+      const minW = Math.max(1, Math.min(r.width, or.width));
+      const aligned =
+        hOverlap / minW >= 0.9 &&
+        Math.abs(r.left - or.left) <= 20 &&
+        Math.abs(r.right - or.right) <= 20;
+      if (!aligned) continue;
+
+      // Adjacent immediately above `el`
+      const gapAbove = r.top - or.bottom;
+      if (gapAbove >= -4 && gapAbove <= 10 && Math.abs(gapAbove) < bestPrevDist) {
+        bestPrevDist = Math.abs(gapAbove);
+        prevEl = other;
+      }
+
+      // Adjacent immediately below `el`
+      const gapBelow = or.top - r.bottom;
+      if (gapBelow >= -4 && gapBelow <= 10 && Math.abs(gapBelow) < bestNextDist) {
+        bestNextDist = Math.abs(gapBelow);
+        nextEl = other;
+      }
+    }
+
+    return { prevEl, nextEl };
+  }
+
+  function updatePanelBubblesAfterSeam(st, replacedIds, addedBubbles, includeAdded) {
+    const dropSet = new Set((replacedIds || []).map((id) => Number(id)));
+    const kept = (st.bubbles || []).filter((b) => !dropSet.has(Number(b.id)));
+    const nextBubbles = includeAdded
+      ? kept.concat((addedBubbles || []).map((b) => ({ ...b, seam_repaired: true })))
+      : kept;
+    st.bubbles = nextBubbles.map((b, idx) => ({ ...b, id: idx + 1 }));
+    if (st.telemetry) {
+      st.telemetry = {
+        ...st.telemetry,
+        bubbles_detected: st.bubbles.length,
+        bubbles_translated: st.bubbles.filter((b) => !b.skipped).length,
+      };
+    }
+  }
+
+  async function maybeStitchSeamPair(topEl, botEl) {
+    if (!settings.stitchSeams || !topEl || !botEl || !topEl.isConnected || !botEl.isConnected) return;
+    const stTop = PANEL_STATE.get(topEl);
+    const stBot = PANEL_STATE.get(botEl);
+    if (!stTop || !stBot) return;
+    if (stTop.status !== "done" || stBot.status !== "done") return;
+    if (Boolean(stTop.lastDetectOnly) !== Boolean(stBot.lastDetectOnly)) return;
+    if (ACTIVE_SEAM_PANELS.has(topEl) || ACTIVE_SEAM_PANELS.has(botEl)) return;
+
+    const topRunSnap = stTop.runId || 0;
+    const botRunSnap = stBot.runId || 0;
+    const detectOnly = Boolean(stTop.lastDetectOnly);
+    const sig = [
+      topRunSnap,
+      botRunSnap,
+      detectOnly ? "det" : "tr",
+      settings.modelId || "",
+      settings.sourceLang,
+      settings.targetLang,
+      settings.confThreshold,
+      settings.translatorEngine || "google",
+    ].join("|");
+
+    const prevStitch = STITCHED_SEAMS.get(topEl);
+    if (prevStitch && prevStitch.botEl === botEl && prevStitch.signature === sig) {
+      return;
+    }
+
+    ACTIVE_SEAM_PANELS.add(topEl);
+    ACTIVE_SEAM_PANELS.add(botEl);
+    try {
+      const [topPayload, botPayload] = await Promise.all([
+        extractPanelPayload(topEl, stTop),
+        extractPanelPayload(botEl, stBot),
+      ]);
+
+      const hintSourceLang =
+        stTop.telemetry?.detected_source_lang || stBot.telemetry?.detected_source_lang || "";
+
+      const res = await sendBg("CBT_TRANSLATE_SEAM", {
+        topImageDataUrl: topPayload.imageDataUrl || null,
+        topImageUrl: topPayload.imageUrl || null,
+        bottomImageDataUrl: botPayload.imageDataUrl || null,
+        bottomImageUrl: botPayload.imageUrl || null,
+        pageUrl: location.href,
+        detectOnly,
+        hintSourceLang,
+        topExistingBubbles: (stTop.bubbles || []).map((b) => ({ id: b.id, bbox: b.bbox })),
+        bottomExistingBubbles: (stBot.bubbles || []).map((b) => ({ id: b.id, bbox: b.bbox })),
+        settings,
+      });
+
+      // Discard stale seam response if either panel was re-translated in the meantime
+      if ((stTop.runId || 0) !== topRunSnap || (stBot.runId || 0) !== botRunSnap) {
+        return;
+      }
+
+      STITCHED_SEAMS.set(topEl, { botEl, signature: sig });
+
+      if (!res || !res.seam_updated) {
+        return;
+      }
+
+      const topPatches = res.top_patches || [];
+      const botPatches = res.bottom_patches || [];
+
+      if (detectOnly) {
+        stTop.debugB64 = await applySeamPatchesToDataUri(
+          stTop.debugB64,
+          topPatches,
+          "debug_b64",
+          res.top_image_width,
+          res.top_image_height
+        );
+        stBot.debugB64 = await applySeamPatchesToDataUri(
+          stBot.debugB64,
+          botPatches,
+          "debug_b64",
+          res.bottom_image_width,
+          res.bottom_image_height
+        );
+      } else {
+        const [topTr, topInp, topDbg, botTr, botInp, botDbg] = await Promise.all([
+          applySeamPatchesToDataUri(
+            stTop.translatedB64,
+            topPatches,
+            "translated_b64",
+            res.top_image_width,
+            res.top_image_height
+          ),
+          applySeamPatchesToDataUri(
+            stTop.inpaintedB64,
+            topPatches,
+            "inpainted_b64",
+            res.top_image_width,
+            res.top_image_height
+          ),
+          applySeamPatchesToDataUri(
+            stTop.debugB64,
+            topPatches,
+            "debug_b64",
+            res.top_image_width,
+            res.top_image_height
+          ),
+          applySeamPatchesToDataUri(
+            stBot.translatedB64,
+            botPatches,
+            "translated_b64",
+            res.bottom_image_width,
+            res.bottom_image_height
+          ),
+          applySeamPatchesToDataUri(
+            stBot.inpaintedB64,
+            botPatches,
+            "inpainted_b64",
+            res.bottom_image_width,
+            res.bottom_image_height
+          ),
+          applySeamPatchesToDataUri(
+            stBot.debugB64,
+            botPatches,
+            "debug_b64",
+            res.bottom_image_width,
+            res.bottom_image_height
+          ),
+        ]);
+        stTop.translatedB64 = topTr;
+        stTop.inpaintedB64 = topInp;
+        stTop.debugB64 = topDbg;
+        stBot.translatedB64 = botTr;
+        stBot.inpaintedB64 = botInp;
+        stBot.debugB64 = botDbg;
+      }
+
+      updatePanelBubblesAfterSeam(stTop, res.replaced_top_bubble_ids, res.seam_bubbles, true);
+      updatePanelBubblesAfterSeam(stBot, res.replaced_bottom_bubble_ids, res.seam_bubbles, false);
+
+      if (stTop.viewMode !== "original") {
+        applyPanelDisplay(topEl, stTop.viewMode);
+      }
+      if (stBot.viewMode !== "original") {
+        applyPanelDisplay(botEl, stBot.viewMode);
+      }
+
+      const count = (res.seam_bubbles || []).length;
+      showToast(`Seam stitched: ${count} split bubble${count > 1 ? "s" : ""} repaired`);
+      renderToolbarState();
+      if (settingsPopoverOpen && activeDrawerTab === "bubbles") {
+        renderDrawerBody();
+      }
+    } catch (err) {
+      console.warn("[ComicDL] Seam stitch skipped:", err);
+    } finally {
+      ACTIVE_SEAM_PANELS.delete(topEl);
+      ACTIVE_SEAM_PANELS.delete(botEl);
+    }
+  }
+
+  async function reconcileAdjacentSeams(el) {
+    if (!settings.stitchSeams || !el || !el.isConnected) return;
+    const { prevEl, nextEl } = findAdjacentSeamNeighbors(el);
+    if (prevEl) {
+      await maybeStitchSeamPair(prevEl, el);
+    }
+    if (nextEl) {
+      await maybeStitchSeamPair(el, nextEl);
+    }
   }
 
   async function translatePanel(el, { detectOnly = false, force = false } = {}) {
@@ -1511,9 +1786,12 @@
           detect_only: true,
         };
         st.status = "done";
+        st.lastDetectOnly = true;
+        st.runId = (st.runId || 0) + 1;
         lastMetricsSnapshot = { telemetry: st.telemetry, bubbles: st.bubbles };
         applyPanelDisplay(el, "debug");
         showToast(`Detect only: ${st.bubbles.length} bubble (${res.detect_ms.toFixed(0)} ms)`);
+        await reconcileAdjacentSeams(el);
       } else {
         st.translatedB64 = res.translated_image_b64;
         st.inpaintedB64 = res.inpainted_image_b64;
@@ -1521,6 +1799,8 @@
         st.bubbles = res.bubbles || [];
         st.telemetry = res.telemetry;
         st.status = "done";
+        st.lastDetectOnly = false;
+        st.runId = (st.runId || 0) + 1;
         lastMetricsSnapshot = { telemetry: st.telemetry, bubbles: st.bubbles };
 
         const desiredView = settings.viewMode || "translated";
@@ -1534,6 +1814,7 @@
             res.telemetry.total_ms / 1000
           ).toFixed(2)}s)`
         );
+        await reconcileAdjacentSeams(el);
       }
     } catch (err) {
       st.status = "error";

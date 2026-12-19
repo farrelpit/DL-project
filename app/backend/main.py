@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import io
+import json
 import platform
 from importlib import metadata as pkg_metadata
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,9 +40,15 @@ from backend.schemas import (
     RerenderResponse,
     SampleInfo,
     TranslateResponse,
+    TranslateSeamResponse,
 )
 from backend.services.detector import ModelNotFoundError, detector_service
-from backend.services.pipeline import run_detect_only, run_full_translation, run_instant_rerender
+from backend.services.pipeline import (
+    run_detect_only,
+    run_full_translation,
+    run_instant_rerender,
+    run_seam_translation,
+)
 from backend.services.translator import TranslationError
 
 
@@ -232,6 +239,61 @@ async def translate_page(
             conf_threshold=_validate_conf(conf_threshold),
             filter_edge_banners=filter_edge_banners,
             translator_engine=translator_engine,
+        )
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except TranslationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+def _parse_existing_bubbles_json(raw_json: Optional[str]) -> List[Dict[str, Any]]:
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, dict)]
+    except Exception:
+        pass
+    return []
+
+
+@app.post("/api/translate-seam", response_model=TranslateSeamResponse, tags=["Inference"])
+async def translate_seam(
+    top_file: UploadFile = File(...),
+    bottom_file: UploadFile = File(...),
+    source_lang: str = Form(default=DEFAULT_SOURCE_LANG),
+    hint_source_lang: Optional[str] = Form(default=None),
+    target_lang: str = Form(default=DEFAULT_TARGET_LANG),
+    model_id: Optional[str] = Form(default=None),
+    conf_threshold: float = Form(default=DEFAULT_CONF_THRESHOLD),
+    translator_engine: str = Form(default="google"),
+    detect_only: bool = Form(default=False),
+    top_existing_bubbles: Optional[str] = Form(default=None),
+    bottom_existing_bubbles: Optional[str] = Form(default=None),
+) -> TranslateSeamResponse:
+    if source_lang not in SUPPORTED_SOURCE_LANGS:
+        raise HTTPException(status_code=400, detail=f"Bahasa sumber tidak didukung: {source_lang}")
+    if target_lang not in SUPPORTED_TARGET_LANGS:
+        raise HTTPException(status_code=400, detail=f"Bahasa target tidak didukung: {target_lang}")
+    if translator_engine not in SUPPORTED_TRANSLATOR_ENGINES:
+        raise HTTPException(status_code=400, detail=f"Engine terjemahan tidak didukung: {translator_engine}")
+
+    top_img = _load_uploaded_image(await top_file.read())
+    bot_img = _load_uploaded_image(await bottom_file.read())
+    try:
+        return run_seam_translation(
+            top_image=top_img,
+            bottom_image=bot_img,
+            source_lang=source_lang,
+            hint_source_lang=hint_source_lang,
+            target_lang=target_lang,
+            model_id=model_id,
+            conf_threshold=_validate_conf(conf_threshold),
+            translator_engine=translator_engine,
+            detect_only=detect_only,
+            top_existing_bubbles=_parse_existing_bubbles_json(top_existing_bubbles),
+            bottom_existing_bubbles=_parse_existing_bubbles_json(bottom_existing_bubbles),
         )
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

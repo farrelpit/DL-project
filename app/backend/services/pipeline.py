@@ -6,18 +6,21 @@ import base64
 import io
 import os
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 from PIL import Image
 
 from backend.config import DEFAULT_CONF_THRESHOLD, DEFAULT_SOURCE_LANG
 from backend.schemas import (
+    BubbleResult,
     DetectOnlyResponse,
     RerenderBubbleInput,
     RerenderResponse,
+    SeamPatch,
     TelemetryData,
     TranslateResponse,
+    TranslateSeamResponse,
 )
 from backend.services.detector import detector_service, draw_debug_overlay, reorder_bubbles_reading_order
 from backend.services.inpainting import inpainting_service
@@ -195,4 +198,368 @@ def run_instant_rerender(
         translated_image_b64=encode_image_b64(translated_img),
         render_ms=render_ms,
         font_sizes=font_sizes,
+    )
+
+
+def _rect_intersection(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> int:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0
+    return (ix2 - ix1) * (iy2 - iy1)
+
+
+def _rect_area(r: Tuple[int, int, int, int]) -> int:
+    return max(0, r[2] - r[0]) * max(0, r[3] - r[1])
+
+
+def _merge_overlapping_rects(rects: List[Tuple[int, int, int, int]]) -> List[Tuple[int, int, int, int]]:
+    if len(rects) <= 1:
+        return list(rects)
+    merged = list(rects)
+    changed = True
+    while changed:
+        changed = False
+        out: List[Tuple[int, int, int, int]] = []
+        for r in merged:
+            placed = False
+            for idx, existing in enumerate(out):
+                if _rect_intersection(existing, r) > 0:
+                    out[idx] = (
+                        min(existing[0], r[0]),
+                        min(existing[1], r[1]),
+                        max(existing[2], r[2]),
+                        max(existing[3], r[3]),
+                    )
+                    placed = True
+                    changed = True
+                    break
+            if not placed:
+                out.append(r)
+        merged = out
+    return merged
+
+
+def _build_half_patch_rects(
+    half_boxes: List[Tuple[int, int, int, int]],
+    existing_bubbles: List[Tuple[int, Tuple[int, int, int, int]]],
+    min_y: int,
+    max_y: int,
+    max_x: int,
+    seam_y: int,
+    is_top_half: bool,
+) -> Tuple[List[Tuple[int, int, int, int]], List[int]]:
+    """Compute clean patch rects on one side of a seam, erasing overlapping old half-bubbles safely."""
+    replaced_ids: List[int] = []
+    replaced_set = set()
+    raw_rects: List[Tuple[int, int, int, int]] = []
+
+    for hb in half_boxes:
+        px1, py1, px2, py2 = hb
+        hb_area = max(1, _rect_area(hb))
+        hb_w = max(1, px2 - px1)
+        for old_id, ob in existing_bubbles:
+            ox1, oy1, ox2, oy2 = ob
+            # Clip old box to this seam strip half
+            cy1 = max(min_y, oy1)
+            cy2 = min(max_y, oy2)
+            cx1 = max(0, ox1)
+            cx2 = min(max_x, ox2)
+            if cx2 <= cx1 or cy2 <= cy1:
+                continue
+            clipped_ob = (cx1, cy1, cx2, cy2)
+            inter = _rect_intersection(hb, clipped_ob)
+            x_ov = max(0, min(px2, cx2) - max(px1, cx1)) / float(min(hb_w, max(1, cx2 - cx1)))
+            near_seam = (seam_y - cy2 <= 28) if is_top_half else (cy1 - seam_y <= 28)
+            min_area = max(1, min(hb_area, _rect_area(clipped_ob)))
+            if (inter / float(min_area) >= 0.20) or (x_ov >= 0.45 and near_seam and inter > 0):
+                px1 = min(px1, cx1)
+                py1 = min(py1, cy1)
+                px2 = max(px2, cx2)
+                py2 = max(py2, cy2)
+                if old_id not in replaced_set:
+                    replaced_set.add(old_id)
+                    replaced_ids.append(old_id)
+
+        # Small pad to cleanly cover antialiased text edges & debug labels without hitting unrelated bubbles
+        pad_x = 4
+        pad_top = 26 if is_top_half else 0
+        pad_bot = 0 if is_top_half else 4
+        cand = (
+            max(0, px1 - pad_x),
+            max(min_y, py1 - pad_top),
+            min(max_x, px2 + pad_x),
+            min(max_y, py2 + pad_bot),
+        )
+        # Ensure padding never intrudes into unrelated existing bubbles on this half
+        for old_id, ob in existing_bubbles:
+            if old_id in replaced_set:
+                continue
+            if _rect_intersection(cand, ob) > 0:
+                cand = (
+                    max(0, px1 - 2),
+                    max(min_y, py1 - (2 if is_top_half else 0)),
+                    min(max_x, px2 + 2),
+                    min(max_y, py2 + (0 if is_top_half else 2)),
+                )
+                break
+
+        if cand[2] > cand[0] and cand[3] > cand[1]:
+            raw_rects.append(cand)
+
+    return _merge_overlapping_rects(raw_rects), replaced_ids
+
+
+def run_seam_translation(
+    top_image: Image.Image,
+    bottom_image: Image.Image,
+    source_lang: str = DEFAULT_SOURCE_LANG,
+    hint_source_lang: Optional[str] = None,
+    target_lang: str = "id",
+    model_id: Optional[str] = None,
+    conf_threshold: float = DEFAULT_CONF_THRESHOLD,
+    translator_engine: str = "google",
+    detect_only: bool = False,
+    top_existing_bubbles: Optional[List[Dict[str, Any]]] = None,
+    bottom_existing_bubbles: Optional[List[Dict[str, Any]]] = None,
+) -> TranslateSeamResponse:
+    """Stitch the seam band between two vertically adjacent webtoon slices and repair split bubbles."""
+    t_total = time.perf_counter()
+    top_rgb = top_image.convert("RGB")
+    bot_rgb = bottom_image.convert("RGB")
+    top_w, top_h = top_rgb.size
+    bot_w, bot_h = bot_rgb.size
+
+    # Near-square seam strip (~1.10 aspect ratio) matches YOLOv8's 640x640 native training geometry
+    # for maximum spatial detail & single-pass speed while giving ~380-520px context each side.
+    band_px = max(360, min(520, int(round(top_w * 0.55))))
+    top_band_h = min(top_h, band_px)
+    top_y_offset = top_h - top_band_h
+    top_band = top_rgb.crop((0, top_y_offset, top_w, top_h))
+
+    bot_band_h_orig = min(bot_h, band_px)
+    bot_band = bot_rgb.crop((0, 0, bot_w, bot_band_h_orig))
+    bot_scale_x = 1.0
+    if bot_w != top_w and bot_w > 0:
+        bot_scale_x = top_w / float(bot_w)
+        bot_band_h = max(1, int(round(bot_band_h_orig * bot_scale_x)))
+        bot_band = bot_band.resize((top_w, bot_band_h), Image.Resampling.LANCZOS)
+    else:
+        bot_band_h = bot_band_h_orig
+
+    seam_y = top_band_h
+    strip_h = top_band_h + bot_band_h
+    seam_img = Image.new("RGB", (top_w, strip_h))
+    seam_img.paste(top_band, (0, 0))
+    seam_img.paste(bot_band, (0, seam_y))
+
+    valid_hints = {"ja", "ko", "zh", "en"}
+    effective_lang = (
+        hint_source_lang
+        if (source_lang == "auto" and hint_source_lang in valid_hints)
+        else source_lang
+    )
+
+    # Stage 1: Detect bubbles on stitched seam band (edge filter disabled so edge context isn't dropped)
+    det = detector_service.detect(
+        image=seam_img,
+        model_id=model_id,
+        conf_threshold=conf_threshold,
+        filter_edge=False,
+        source_lang=effective_lang,
+    )
+
+    # Keep ONLY bubbles that genuinely cross the seam line y = seam_y
+    seam_margin = 4
+    seam_bubbles: List[BubbleResult] = [
+        b
+        for b in det.bubbles
+        if b.bbox[1] < (seam_y - seam_margin) and b.bbox[3] > (seam_y + seam_margin)
+    ]
+
+    if not seam_bubbles:
+        return TranslateSeamResponse(
+            seam_updated=False,
+            top_image_width=top_w,
+            top_image_height=top_h,
+            bottom_image_width=bot_w,
+            bottom_image_height=bot_h,
+            detected_source_lang=effective_lang if effective_lang in valid_hints else None,
+            detect_ms=det.detect_ms,
+            total_ms=round((time.perf_counter() - t_total) * 1000.0, 2),
+            model_used=det.model_used,
+            device=det.device,
+        )
+
+    # Re-index seam bubbles 1..k cleanly
+    for idx, b in enumerate(seam_bubbles, start=1):
+        b.id = idx
+
+    ocr_ms = 0.0
+    translate_ms = 0.0
+    inpaint_ms = 0.0
+    render_ms = 0.0
+    resolved_lang: Optional[str] = effective_lang if effective_lang in valid_hints else None
+
+    translated_img: Optional[Image.Image] = None
+    inpainted_img: Optional[Image.Image] = None
+
+    if detect_only:
+        active_bubbles = seam_bubbles
+        debug_img = draw_debug_overlay(seam_img, active_bubbles)
+    else:
+        ocr_ms, detected_lang = ocr_service.process_bubbles(
+            seam_img,
+            seam_bubbles,
+            source_lang=effective_lang,
+        )
+        if source_lang == "auto" and detected_lang:
+            seam_bubbles = reorder_bubbles_reading_order(seam_bubbles, source_lang=detected_lang)
+
+        active_bubbles = [b for b in seam_bubbles if not b.skipped]
+        if not active_bubbles:
+            return TranslateSeamResponse(
+                seam_updated=False,
+                top_image_width=top_w,
+                top_image_height=top_h,
+                bottom_image_width=bot_w,
+                bottom_image_height=bot_h,
+                detected_source_lang=detected_lang or resolved_lang,
+                detect_ms=det.detect_ms,
+                ocr_ms=ocr_ms,
+                total_ms=round((time.perf_counter() - t_total) * 1000.0, 2),
+                model_used=det.model_used,
+                device=det.device,
+            )
+
+        translate_ms, _cache_hits, resolved_lang = translator_service.translate_bubbles(
+            active_bubbles,
+            source_lang=effective_lang,
+            target_lang=target_lang,
+            engine=translator_engine,
+            detected_source_lang=detected_lang,
+        )
+
+        inpainted_img, bg_meta, inpaint_ms = inpainting_service.inpaint_bubbles(seam_img, active_bubbles)
+        for b in active_bubbles:
+            meta = bg_meta.get(b.id)
+            if meta is not None:
+                b.bg_color = meta.bg_color_rgb
+                b.is_dark_bubble = meta.is_dark_bubble
+                b.text_box = meta.text_box
+
+        translated_img, font_sizes, render_ms = renderer_service.render_bubbles(inpainted_img, active_bubbles)
+        for b in active_bubbles:
+            if b.id in font_sizes:
+                b.font_size_used = font_sizes[b.id]
+
+        debug_img = draw_debug_overlay(seam_img, active_bubbles)
+
+    # Map caller's existing panel bubble boxes into seam-strip coordinates
+    top_existing_mapped: List[Tuple[int, Tuple[int, int, int, int]]] = []
+    for item in top_existing_bubbles or []:
+        bbox = item.get("bbox")
+        bid = item.get("id")
+        if isinstance(bbox, list) and len(bbox) == 4 and bid is not None:
+            top_existing_mapped.append(
+                (int(bid), (int(bbox[0]), int(bbox[1]) - top_y_offset, int(bbox[2]), int(bbox[3]) - top_y_offset))
+            )
+
+    bot_existing_mapped: List[Tuple[int, Tuple[int, int, int, int]]] = []
+    for item in bottom_existing_bubbles or []:
+        bbox = item.get("bbox")
+        bid = item.get("id")
+        if isinstance(bbox, list) and len(bbox) == 4 and bid is not None:
+            bot_existing_mapped.append(
+                (
+                    int(bid),
+                    (
+                        int(round(int(bbox[0]) * bot_scale_x)),
+                        seam_y + int(round(int(bbox[1]) * bot_scale_x)),
+                        int(round(int(bbox[2]) * bot_scale_x)),
+                        seam_y + int(round(int(bbox[3]) * bot_scale_x)),
+                    ),
+                )
+            )
+
+    top_half_boxes = [(b.bbox[0], b.bbox[1], b.bbox[2], seam_y) for b in active_bubbles]
+    bot_half_boxes = [(b.bbox[0], seam_y, b.bbox[2], b.bbox[3]) for b in active_bubbles]
+
+    top_rects, replaced_top_ids = _build_half_patch_rects(
+        half_boxes=top_half_boxes,
+        existing_bubbles=top_existing_mapped,
+        min_y=0,
+        max_y=seam_y,
+        max_x=top_w,
+        seam_y=seam_y,
+        is_top_half=True,
+    )
+    bot_rects, replaced_bot_ids = _build_half_patch_rects(
+        half_boxes=bot_half_boxes,
+        existing_bubbles=bot_existing_mapped,
+        min_y=seam_y,
+        max_y=strip_h,
+        max_x=top_w,
+        seam_y=seam_y,
+        is_top_half=False,
+    )
+
+    top_patches: List[SeamPatch] = []
+    for px1, py1, px2, py2 in top_rects:
+        top_patches.append(
+            SeamPatch(
+                bbox=[px1, py1 + top_y_offset, px2, py2 + top_y_offset],
+                translated_b64=encode_image_b64(translated_img.crop((px1, py1, px2, py2))) if translated_img else None,
+                inpainted_b64=encode_image_b64(inpainted_img.crop((px1, py1, px2, py2))) if inpainted_img else None,
+                debug_b64=encode_image_b64(debug_img.crop((px1, py1, px2, py2))),
+            )
+        )
+
+    bot_patches: List[SeamPatch] = []
+    for px1, py1, px2, py2 in bot_rects:
+        bx1 = max(0, min(bot_w - 1, int(round(px1 / bot_scale_x))))
+        by1 = max(0, min(bot_h - 1, int(round((py1 - seam_y) / bot_scale_x))))
+        bx2 = max(bx1 + 1, min(bot_w, int(round(px2 / bot_scale_x))))
+        by2 = max(by1 + 1, min(bot_h, int(round((py2 - seam_y) / bot_scale_x))))
+        target_sz = (bx2 - bx1, by2 - by1)
+
+        def _crop_bot(src: Optional[Image.Image]) -> Optional[str]:
+            if src is None:
+                return None
+            patch = src.crop((px1, py1, px2, py2))
+            if patch.size != target_sz:
+                patch = patch.resize(target_sz, Image.Resampling.LANCZOS)
+            return encode_image_b64(patch)
+
+        bot_patches.append(
+            SeamPatch(
+                bbox=[bx1, by1, bx2, by2],
+                translated_b64=_crop_bot(translated_img),
+                inpainted_b64=_crop_bot(inpainted_img),
+                debug_b64=_crop_bot(debug_img),
+            )
+        )
+
+    return TranslateSeamResponse(
+        seam_updated=True,
+        top_patches=top_patches,
+        bottom_patches=bot_patches,
+        seam_bubbles=active_bubbles,
+        replaced_top_bubble_ids=replaced_top_ids,
+        replaced_bottom_bubble_ids=replaced_bot_ids,
+        top_image_width=top_w,
+        top_image_height=top_h,
+        bottom_image_width=bot_w,
+        bottom_image_height=bot_h,
+        detected_source_lang=resolved_lang,
+        detect_ms=det.detect_ms,
+        ocr_ms=ocr_ms,
+        translate_ms=translate_ms,
+        inpaint_ms=inpaint_ms,
+        render_ms=render_ms,
+        total_ms=round((time.perf_counter() - t_total) * 1000.0, 2),
+        model_used=det.model_used,
+        device=det.device,
     )

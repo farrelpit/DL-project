@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import re
 import sys
 from pathlib import Path
@@ -181,6 +182,58 @@ async def _verify_api_and_rerender(clean_img: Image.Image, bubbles: list[BubbleR
                 f"[PASS] POST /api/detect-only (tall webtoon 700x3600 tiled) -> "
                 f"{len(tall_payload['bubbles'])} bubbles in {tall_payload['detect_ms']}ms"
             )
+
+            # Verify POST /api/translate-seam: split sample_manhwa_kr.png across bubble #2 (y=460)
+            top_slice = base_sample.crop((0, 0, base_sample.width, 460))
+            bot_slice = base_sample.crop((0, 460, base_sample.width, base_sample.height))
+            top_buf, bot_buf = io.BytesIO(), io.BytesIO()
+            top_slice.save(top_buf, format="PNG")
+            bot_slice.save(bot_buf, format="PNG")
+            top_buf.seek(0)
+            bot_buf.seek(0)
+
+            seam_resp = await client.post(
+                "/api/translate-seam",
+                files={
+                    "top_file": ("slice_top.png", top_buf, "image/png"),
+                    "bottom_file": ("slice_bot.png", bot_buf, "image/png"),
+                },
+                data={
+                    "detect_only": "true",
+                    "top_existing_bubbles": json.dumps([{"id": 99, "bbox": [145, 385, 610, 460]}]),
+                },
+            )
+            assert seam_resp.status_code == 200, f"/api/translate-seam failed: {seam_resp.text}"
+            seam_data = seam_resp.json()
+            assert seam_data["seam_updated"] is True, f"Expected seam_updated=True, got {seam_data}"
+            assert len(seam_data["seam_bubbles"]) >= 1
+            assert len(seam_data["top_patches"]) >= 1 and len(seam_data["bottom_patches"]) >= 1
+            assert 99 in seam_data["replaced_top_bubble_ids"], seam_data["replaced_top_bubble_ids"]
+            assert seam_data["top_patches"][0]["bbox"][3] == 460
+            assert seam_data["bottom_patches"][0]["bbox"][1] == 0
+            print(
+                f"[PASS] POST /api/translate-seam (split bubble y=460) -> "
+                f"{len(seam_data['seam_bubbles'])} repaired, patches={len(seam_data['top_patches'])}+{len(seam_data['bottom_patches'])}"
+            )
+
+            # Verify fast-path when slice cuts cleanly between bubbles (y=310, no bubble crossing seam)
+            clean_top = base_sample.crop((0, 0, base_sample.width, 310))
+            clean_bot = base_sample.crop((0, 310, base_sample.width, base_sample.height))
+            ct_buf, cb_buf = io.BytesIO(), io.BytesIO()
+            clean_top.save(ct_buf, format="PNG")
+            clean_bot.save(cb_buf, format="PNG")
+            ct_buf.seek(0)
+            cb_buf.seek(0)
+            clean_seam = await client.post(
+                "/api/translate-seam",
+                files={
+                    "top_file": ("clean_top.png", ct_buf, "image/png"),
+                    "bottom_file": ("clean_bot.png", cb_buf, "image/png"),
+                },
+                data={"detect_only": "true"},
+            )
+            assert clean_seam.status_code == 200 and clean_seam.json()["seam_updated"] is False
+            print("[PASS] POST /api/translate-seam fast-path (no split bubble -> seam_updated=False)")
         else:
             assert d.status_code == 503, f"Expected 503 when weights missing, got {d.status_code}"
             print("[PASS] POST /api/detect-only gracefully returns 503 with weight-placement guidance")

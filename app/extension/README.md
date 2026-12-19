@@ -7,6 +7,7 @@ Browser extension (Manifest V3 untuk Chrome / Edge / Brave) yang mengubah pipeli
 1. **Floating Toolbar di Atas Panel Komik:**
    - **Translate:** Menerjemahkan panel langsung di tempat (*in-place*) menggunakan detektor YOLOv8 hasil training (`ManwgaSpeechBubble`), Dual OCR (`manga-ocr` + `EasyOCR`), Batch MT (`Google` / `MarianMT`), Telea Inpainting, dan Smart Comic Text Renderer.
    - **Toggle Auto Translate:** Otomatis mendeteksi dan menerjemahkan panel yang terlihat saat *scroll* halaman webtoon/manga.
+   - **Automatic Vertical Seam Stitching:** Otomatis mendeteksi dan menyambungkan kembali *speech bubble* yang terpotong di batas antara 2 gambar webtoon vertikal berurutan (`POST /api/translate-seam`), lalu menambal hasil terjemahan utuhnya secara *pixel-aligned* ke kedua panel.
    - **Download Image:** Mengunduh hasil gambar terjemahan (`.png`) langsung dari floating bar.
    - **View Mode Toggle:** Berpindah cepat antara **Translated**, **Original**, **Debug Overlay** (bbox + confidence + reading order), dan **Clean Inpainted**.
    - **Status & Quick Settings Badge:** Menampilkan jumlah *bubble* dan waktu inferensi, sekaligus tombol buka **Full Settings Drawer** langsung di halaman.

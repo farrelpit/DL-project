@@ -124,6 +124,35 @@ class RerenderResponse(BaseModel):
     font_sizes: Dict[int, int] = Field(default_factory=dict)
 
 
+class SeamPatch(BaseModel):
+    bbox: List[int] = Field(..., min_length=4, max_length=4, description="[x1, y1, x2, y2] in target panel space")
+    translated_b64: Optional[str] = None
+    inpainted_b64: Optional[str] = None
+    debug_b64: Optional[str] = None
+
+
+class TranslateSeamResponse(BaseModel):
+    seam_updated: bool
+    top_patches: List[SeamPatch] = Field(default_factory=list)
+    bottom_patches: List[SeamPatch] = Field(default_factory=list)
+    seam_bubbles: List[BubbleResult] = Field(default_factory=list)
+    replaced_top_bubble_ids: List[int] = Field(default_factory=list)
+    replaced_bottom_bubble_ids: List[int] = Field(default_factory=list)
+    top_image_width: int = 0
+    top_image_height: int = 0
+    bottom_image_width: int = 0
+    bottom_image_height: int = 0
+    detected_source_lang: Optional[str] = None
+    detect_ms: float = 0.0
+    ocr_ms: float = 0.0
+    translate_ms: float = 0.0
+    inpaint_ms: float = 0.0
+    render_ms: float = 0.0
+    total_ms: float = 0.0
+    model_used: str = ""
+    device: str = ""
+
+
 class SampleInfo(BaseModel):
     id: str
     title: str

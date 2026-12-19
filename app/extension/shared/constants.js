@@ -22,6 +22,7 @@
     viewMode: "translated",
     showFloatingToolbar: true,
     showDebugMetrics: false,
+    stitchSeams: true,
     minImageSize: 220,
   };
 
@@ -95,6 +96,7 @@
     debug: "Overlay YOLOv8 bounding boxes, confidence scores, and reading order.",
     metrics: "Show per-stage timing (Detect, OCR, Translate, Inpaint, Render) and Detect/OCR confidence stats.",
     toolbar: "Show compact floating toolbar over comic panels on web pages.",
+    seam: "Automatically stitch speech bubbles split across adjacent webtoon image slices.",
     conf: "Detection confidence (0.15 = higher recall, 0.85 = stricter precision).",
     view: "Switch display between Translated, Debug Boxes, or Clean Inpainted.",
     minsize: "Minimum width & height (px) for an image to be treated as a comic panel.",
@@ -125,6 +127,7 @@
       merged.disabledHosts = [];
     }
     merged.showDebugMetrics = Boolean(merged.showDebugMetrics);
+    merged.stitchSeams = merged.stitchSeams !== false;
     merged.confThreshold = Math.max(0.15, Math.min(0.85, Number(merged.confThreshold) || 0.30));
     merged.minImageSize = Math.max(100, Math.min(800, Number(merged.minImageSize) || 220));
     merged.apiBaseUrl = String(merged.apiBaseUrl || DEFAULT_SETTINGS.apiBaseUrl).replace(/\/+$/, "");

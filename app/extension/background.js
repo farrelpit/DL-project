@@ -187,6 +187,74 @@ async function handleApiTranslate(payload) {
   }
 }
 
+async function resolveImageBlob(dataUrl, imageUrl, pageUrl) {
+  if (dataUrl) {
+    return await dataUrlToBlob(dataUrl);
+  }
+  if (imageUrl) {
+    return await fetchImageAsBlob(imageUrl, pageUrl);
+  }
+  throw new Error("No image provided for seam stitching.");
+}
+
+async function handleApiTranslateSeam(payload) {
+  const keepAlive = setInterval(() => {
+    try {
+      chrome.runtime.getPlatformInfo(() => {});
+    } catch {}
+  }, 20000);
+  try {
+    const settings = mergeSettings(payload.settings || (await getSettings()));
+    const apiBase = settings.apiBaseUrl;
+
+    const [topBlob, bottomBlob] = await Promise.all([
+      resolveImageBlob(payload.topImageDataUrl, payload.topImageUrl, payload.pageUrl),
+      resolveImageBlob(payload.bottomImageDataUrl, payload.bottomImageUrl, payload.pageUrl),
+    ]);
+
+    const form = new FormData();
+    form.append("top_file", topBlob, `seam_top_${Date.now()}.${guessExtension(topBlob.type)}`);
+    form.append("bottom_file", bottomBlob, `seam_bot_${Date.now()}.${guessExtension(bottomBlob.type)}`);
+    form.append("source_lang", settings.sourceLang);
+    if (payload.hintSourceLang) {
+      form.append("hint_source_lang", String(payload.hintSourceLang));
+    }
+    form.append("target_lang", settings.targetLang);
+    form.append("model_id", settings.modelId || "");
+    form.append("conf_threshold", String(settings.confThreshold));
+    form.append("translator_engine", settings.translatorEngine || "google");
+    form.append("detect_only", String(Boolean(payload.detectOnly)));
+    if (payload.topExistingBubbles) {
+      form.append("top_existing_bubbles", JSON.stringify(payload.topExistingBubbles));
+    }
+    if (payload.bottomExistingBubbles) {
+      form.append("bottom_existing_bubbles", JSON.stringify(payload.bottomExistingBubbles));
+    }
+
+    let resp;
+    try {
+      resp = await fetch(`${apiBase}/api/translate-seam`, { method: "POST", body: form });
+    } catch {
+      throw new Error(`Cannot reach DL backend (${apiBase}) for seam stitching.`);
+    }
+
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const errJson = await resp.json();
+        if (errJson && errJson.detail) detail = errJson.detail;
+      } catch {
+        // ignore parse failure
+      }
+      throw new Error(detail);
+    }
+
+    return await resp.json();
+  } finally {
+    clearInterval(keepAlive);
+  }
+}
+
 async function handleHealthCheck(apiBaseUrl, reload = false) {
   const settings = await getSettings();
   const base = (apiBaseUrl || settings.apiBaseUrl).replace(/\/+$/, "");
@@ -259,6 +327,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         case "CBT_TRANSLATE_IMAGE": {
           const data = await handleApiTranslate(message.payload || {});
+          sendResponse({ ok: true, data });
+          break;
+        }
+        case "CBT_TRANSLATE_SEAM": {
+          const data = await handleApiTranslateSeam(message.payload || {});
           sendResponse({ ok: true, data });
           break;
         }
