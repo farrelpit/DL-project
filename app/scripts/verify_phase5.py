@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import re
 import sys
 from pathlib import Path
 
@@ -101,6 +103,7 @@ async def _verify_api_and_rerender(clean_img: Image.Image, bubbles: list[BubbleR
                         "skipped": b.skipped,
                         "is_dark_bubble": b.is_dark_bubble,
                         "bg_color": b.bg_color,
+                        "text_box": b.text_box,
                     }
                     for b in bubbles
                 ],
@@ -131,20 +134,58 @@ async def _verify_api_and_rerender(clean_img: Image.Image, bubbles: list[BubbleR
         assert img_resp.status_code == 200 and img_resp.headers["content-type"].startswith("image/")
         print(f"[PASS] GET /api/samples -> {len(samples)} built-in samples verified")
 
-        # 4. Detect-only behavior check
+        # 4. Detect-only behavior check (standard page + tiled tall webtoon strip)
         with (SAMPLES_DIR / "sample_comic_en.png").open("rb") as f:
             d = await client.post("/api/detect-only", files={"file": ("sample_comic_en.png", f, "image/png")})
         if h_json["ready_for_inference"]:
             assert d.status_code == 200, f"/api/detect-only failed: {d.text}"
             print(f"[PASS] POST /api/detect-only -> {len(d.json()['bubbles'])} bubbles in {d.json()['detect_ms']}ms")
+
+            # Verify tall webtoon strip tiled detection via HTTP multipart upload
+            tall_buf = io.BytesIO()
+            base_sample = Image.open(SAMPLES_DIR / "sample_manhwa_kr.png").convert("RGB")
+            tall_strip = Image.new("RGB", (700, 3600), (245, 245, 245))
+            tall_strip.paste(base_sample.resize((700, 1110)), (0, 100))
+            tall_strip.paste(base_sample.resize((700, 1110)), (0, 2200))
+            tall_strip.save(tall_buf, format="PNG")
+            tall_buf.seek(0)
+            d_tall = await client.post(
+                "/api/detect-only",
+                files={"file": ("tall_webtoon.png", tall_buf, "image/png")},
+            )
+            assert d_tall.status_code == 200, f"/api/detect-only tall strip failed: {d_tall.text}"
+            tall_payload = d_tall.json()
+            assert len(tall_payload["bubbles"]) >= 4, f"Expected >=4 tiled bubbles, got {len(tall_payload['bubbles'])}"
+            print(
+                f"[PASS] POST /api/detect-only (tall webtoon 700x3600 tiled) -> "
+                f"{len(tall_payload['bubbles'])} bubbles in {tall_payload['detect_ms']}ms"
+            )
         else:
             assert d.status_code == 503, f"Expected 503 when weights missing, got {d.status_code}"
             print("[PASS] POST /api/detect-only gracefully returns 503 with weight-placement guidance")
 
-        # 5. Frontend static serving check (when built)
+        # 5. Model reload endpoint & Chrome Extension endpoints (/demo-reader + PNA header)
+        rel = await client.post("/api/models/reload")
+        assert rel.status_code == 200, f"/api/models/reload failed: {rel.text}"
+        print(f"[PASS] POST /api/models/reload -> {len(rel.json()['available_models'])} models")
+
+        demo = await client.get(
+            "/demo-reader",
+            headers={"Access-Control-Request-Private-Network": "true"},
+        )
+        assert demo.status_code == 200 and "Comic DL Extension Demo Reader" in demo.text
+        assert demo.headers.get("access-control-allow-private-network") == "true"
+        print("[PASS] GET /demo-reader -> 200 OK + Chrome Private-Network-Access header verified")
+
+        # 6. Frontend static serving check (index.html + built JS/CSS assets)
         root = await client.get("/")
         assert root.status_code == 200 and "Comic Bubble Translator" in root.text
-        print("[PASS] GET / serves built React frontend (dist/index.html)")
+        asset_paths = re.findall(r'(?:src|href)="(/assets/[^"]+)"', root.text)
+        assert len(asset_paths) >= 2, f"Built JS/CSS assets missing in dist/index.html: {root.text}"
+        for asset_path in asset_paths:
+            a_resp = await client.get(asset_path)
+            assert a_resp.status_code == 200 and len(a_resp.content) > 1000, f"Failed serving {asset_path}"
+        print(f"[PASS] GET / serves built React frontend + {len(asset_paths)} static asset bundles")
 
 
 def test_inpainting_rendering_and_api() -> None:
@@ -199,6 +240,7 @@ def test_inpainting_rendering_and_api() -> None:
     for b in bubbles:
         b.bg_color = bg_meta[b.id].bg_color_rgb
         b.is_dark_bubble = bg_meta[b.id].is_dark_bubble
+        b.text_box = bg_meta[b.id].text_box
 
     rendered_img, font_sizes, render_ms = renderer_service.render_bubbles(clean_img, bubbles)
     assert rendered_img.size == img.size

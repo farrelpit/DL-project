@@ -1,0 +1,16 @@
+# Exclude local virtualenvs, Windows node_modules, caches, and local test outputs from Docker build context
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+scripts/outputs/
+extension/
+.cache/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,8 +1,8 @@
 """Phase 6 Automated End-to-End OOD Benchmark Script.
 
 Runs the real Comic Bubble Translator pipeline across a folder of Out-of-Distribution (OOD)
-comic pages, comparing available trained models (e.g., manwga_exp4_yolov8s vs manwga_exp1_yolov8n vs manwga_exp2_color_yolov8n) and
-exporting per-image & aggregated latency/memory CSV reports for Technical Report Chapter 8.
+comic pages, comparing available trained models (e.g., manwga_exp5_dark_yolov8s vs manwga_exp1_yolov8n vs manwga_exp4_yolov8s) and
+exporting per-image & aggregated latency/memory/confidence CSV reports for Technical Report Chapter 8.
 
 Example usage:
     app\\.venv\\Scripts\\python.exe app\\scripts\\benchmark_phase6.py ^
@@ -85,7 +85,7 @@ def main() -> None:
     if not available:
         print(
             "[ERROR] Tidak ada file .pt ditemukan di app/models/. "
-            "Unduh manwga_exp4_yolov8s_best.pt (serta manwga_exp1_yolov8n_best.pt / manwga_exp2_color_yolov8n_best.pt) terlebih dahulu."
+            "Unduh manwga_exp5_dark_yolov8s_best.pt (serta manwga_exp1_yolov8n_best.pt / manwga_exp4_yolov8s_best.pt) terlebih dahulu."
         )
         sys.exit(1)
 
@@ -134,6 +134,7 @@ def main() -> None:
                     "width": det_res.image_width,
                     "height": det_res.image_height,
                     "source_lang": src_lang,
+                    "detected_source_lang": src_lang,
                     "target_lang": args.target_lang,
                     "translator_engine": "none",
                     "bubbles_detected": len(det_res.bubbles),
@@ -141,6 +142,12 @@ def main() -> None:
                     "bubbles_skipped": 0,
                     "filtered_nested": det_res.bubbles_filtered_nested,
                     "filtered_edge": det_res.bubbles_filtered_edge,
+                    "avg_detect_conf": (
+                        round(statistics.mean(b.confidence for b in det_res.bubbles), 4)
+                        if det_res.bubbles
+                        else None
+                    ),
+                    "avg_ocr_conf": None,
                     "detect_ms": det_res.detect_ms,
                     "ocr_ms": 0.0,
                     "translate_ms": 0.0,
@@ -171,6 +178,7 @@ def main() -> None:
                     "width": t.image_width,
                     "height": t.image_height,
                     "source_lang": src_lang,
+                    "detected_source_lang": t.detected_source_lang or src_lang,
                     "target_lang": args.target_lang,
                     "translator_engine": t.translator_engine,
                     "bubbles_detected": t.bubbles_detected,
@@ -178,6 +186,8 @@ def main() -> None:
                     "bubbles_skipped": t.bubbles_skipped,
                     "filtered_nested": t.bubbles_filtered_nested,
                     "filtered_edge": t.bubbles_filtered_edge,
+                    "avg_detect_conf": t.avg_detect_conf,
+                    "avg_ocr_conf": t.avg_ocr_conf,
                     "detect_ms": t.detect_ms,
                     "ocr_ms": t.ocr_ms,
                     "translate_ms": t.translate_ms,
