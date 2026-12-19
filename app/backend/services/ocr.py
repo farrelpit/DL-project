@@ -82,24 +82,53 @@ def analyze_text_script(text: str) -> Dict[str, int]:
     return counts
 
 
-def has_interior_text_strokes(crop: Image.Image) -> bool:
-    """Return True only if the inner ellipse of the crop contains stroke-like contrast.
+def has_interior_text_strokes(
+    crop: Image.Image,
+    bbox_in_crop: Optional[Tuple[int, int, int, int]] = None,
+    clipped_edges: Tuple[bool, bool, bool, bool] = (False, False, False, False),
+) -> bool:
+    """Return True only if the interior of the crop contains stroke-like contrast.
 
     Prevents VisionEncoderDecoder OCR models (like manga-ocr) from hallucinating text on
-    solid dark character silhouettes, blank panels, or flat false-positive detections.
+    solid dark character silhouettes, blank panels, or flat false-positive detections,
+    while allowing cut-off text hugging an image-clipped edge (e.g. split webtoon bubbles).
     """
     gray = np.array(crop.convert("L"), dtype=np.float32)
+    if bbox_in_crop is not None:
+        bx1, by1, bx2, by2 = bbox_in_crop
+        bx1 = max(0, min(gray.shape[1] - 1, int(bx1)))
+        by1 = max(0, min(gray.shape[0] - 1, int(by1)))
+        bx2 = max(bx1 + 1, min(gray.shape[1], int(bx2)))
+        by2 = max(by1 + 1, min(gray.shape[0], int(by2)))
+        gray = gray[by1:by2, bx1:bx2]
+
     h, w = gray.shape[:2]
     if h < 12 or w < 12:
         return False
 
+    clip_l, clip_t, clip_r, clip_b = clipped_edges
+    any_clip = clip_l or clip_t or clip_r or clip_b
+
     yy, xx = np.ogrid[:h, :w]
-    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
-    ry, rx = max(h / 2.0, 1.0), max(w / 2.0, 1.0)
+    if clip_l and not clip_r:
+        cx, rx = 0.0, max(float(w), 1.0)
+    elif clip_r and not clip_l:
+        cx, rx = float(w - 1), max(float(w), 1.0)
+    else:
+        cx, rx = (w - 1) / 2.0, max(w / 2.0, 1.0)
+
+    if clip_t and not clip_b:
+        cy, ry = 0.0, max(float(h), 1.0)
+    elif clip_b and not clip_t:
+        cy, ry = float(h - 1), max(float(h), 1.0)
+    else:
+        cy, ry = (h - 1) / 2.0, max(h / 2.0, 1.0)
+
     norm_r2 = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
 
-    # Focus strictly on interior (radius <= 0.72) to ignore outer bubble borders / speed-lines
-    inner_mask = norm_r2 <= (0.72**2)
+    # Focus on interior to ignore outer bubble borders / speed-lines while reaching clipped image edges
+    radius = 0.80 if any_clip else (0.76 if bbox_in_crop is not None else 0.72)
+    inner_mask = norm_r2 <= (radius**2)
     if np.count_nonzero(inner_mask) < 24:
         inner_mask = np.ones((h, w), dtype=bool)
 
@@ -159,6 +188,8 @@ class _CropMeta:
     origin_x: int
     origin_y: int
     scale: float
+    bbox_in_crop: Optional[Tuple[int, int, int, int]] = None
+    clipped_edges: Tuple[bool, bool, bool, bool] = (False, False, False, False)
 
 
 def _prepare_bubble_crop_with_meta(image: Image.Image, bbox: List[int]) -> _CropMeta:
@@ -177,7 +208,19 @@ def _prepare_bubble_crop_with_meta(image: Image.Image, bbox: List[int]) -> _Crop
     if min(w, h) < 56 and max(w, h) > 0:
         scale = 2.0
         crop = crop.resize((int(w * scale), int(h * scale)), Image.Resampling.BICUBIC)
-    return _CropMeta(crop=crop, origin_x=cx1, origin_y=cy1, scale=scale)
+    bx1 = max(0, min(crop.width - 1, int(round((x1 - cx1) * scale))))
+    by1 = max(0, min(crop.height - 1, int(round((y1 - cy1) * scale))))
+    bx2 = max(bx1 + 1, min(crop.width, int(round((x2 - cx1) * scale))))
+    by2 = max(by1 + 1, min(crop.height, int(round((y2 - cy1) * scale))))
+    clipped_edges = (x1 <= 2, y1 <= 2, x2 >= img_w - 2, y2 >= img_h - 2)
+    return _CropMeta(
+        crop=crop,
+        origin_x=cx1,
+        origin_y=cy1,
+        scale=scale,
+        bbox_in_crop=(bx1, by1, bx2, by2),
+        clipped_edges=clipped_edges,
+    )
 
 
 def _prepare_bubble_crop(image: Image.Image, bbox: List[int]) -> Image.Image:
@@ -254,6 +297,127 @@ def _boxes_to_page_coords(
             continue
 
     return page_boxes
+
+
+def _rect_inter_area(a: Sequence[int], b: Sequence[int]) -> int:
+    ix1 = max(int(a[0]), int(b[0]))
+    iy1 = max(int(a[1]), int(b[1]))
+    ix2 = min(int(a[2]), int(b[2]))
+    iy2 = min(int(a[3]), int(b[3]))
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0
+    return (ix2 - ix1) * (iy2 - iy1)
+
+
+def _norm_box_center_dist(px: float, py: float, box: Sequence[int]) -> float:
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+    rx = max((x2 - x1) * 0.5, 1.0)
+    ry = max((y2 - y1) * 0.5, 1.0)
+    dx = (px - cx) / rx
+    dy = (py - cy) / ry
+    return float((dx * dx + dy * dy) ** 0.5)
+
+
+def _belongs_to_sibling_bubble(
+    page_box: Sequence[int],
+    own_bbox: Sequence[int],
+    sibling_bboxes: Sequence[Sequence[int]],
+    crop_edge_clipped: bool = False,
+) -> bool:
+    """Return True if a CRAFT text box detected in own_bbox's padded crop belongs to an overlapping sibling."""
+    if not sibling_bboxes:
+        return False
+    tx1, ty1, tx2, ty2 = int(page_box[0]), int(page_box[1]), int(page_box[2]), int(page_box[3])
+    tcx = (tx1 + tx2) * 0.5
+    tcy = (ty1 + ty2) * 0.5
+    ox1, oy1, ox2, oy2 = int(own_bbox[0]), int(own_bbox[1]), int(own_bbox[2]), int(own_bbox[3])
+
+    own_center_inside = (ox1 <= tcx <= ox2) and (oy1 <= tcy <= oy2)
+    own_inter = _rect_inter_area(page_box, own_bbox)
+    own_dist = _norm_box_center_dist(tcx, tcy, own_bbox)
+    near_own_border = (
+        crop_edge_clipped
+        or tx1 <= ox1 + 6
+        or ty1 <= oy1 + 6
+        or tx2 >= ox2 - 6
+        or ty2 >= oy2 - 6
+    )
+
+    for sb in sibling_bboxes:
+        sx1, sy1, sx2, sy2 = int(sb[0]), int(sb[1]), int(sb[2]), int(sb[3])
+        if not ((sx1 <= tcx <= sx2) and (sy1 <= tcy <= sy2)):
+            continue
+        if not own_center_inside:
+            return True
+        sib_inter = _rect_inter_area(page_box, sb)
+        sib_dist = _norm_box_center_dist(tcx, tcy, sb)
+        if near_own_border and sib_inter >= own_inter and sib_dist < own_dist * 0.85:
+            return True
+    return False
+
+
+def _filter_sibling_craft_boxes(
+    h_boxes: List[List[int]],
+    f_boxes: List[Any],
+    meta: _CropMeta,
+    own_bbox: Optional[Sequence[int]],
+    sibling_bboxes: Optional[Sequence[Sequence[int]]],
+    img_w: int,
+    img_h: int,
+) -> Tuple[List[List[int]], List[Any]]:
+    """Drop CRAFT text boxes bled from overlapping sibling bubbles to protect OCR text and inpainting."""
+    if not own_bbox or not sibling_bboxes or (not h_boxes and not f_boxes):
+        return h_boxes, f_boxes
+
+    pad = 14
+    ox1, oy1, ox2, oy2 = int(own_bbox[0]), int(own_bbox[1]), int(own_bbox[2]), int(own_bbox[3])
+    nearby = [
+        sb
+        for sb in sibling_bboxes
+        if (
+            min(ox2, int(sb[2])) + pad > max(ox1, int(sb[0]))
+            and min(oy2, int(sb[3])) + pad > max(oy1, int(sb[1]))
+        )
+    ]
+    if not nearby:
+        return h_boxes, f_boxes
+
+    inv_s = 1.0 / max(meta.scale, 1e-6)
+    cw, ch = meta.crop.size
+    edge_tol = 3.0
+
+    kept_h: List[List[int]] = []
+    for box in h_boxes:
+        if len(box) < 4:
+            continue
+        lx1, lx2, ly1, ly2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+        px1 = max(0, min(img_w - 1, int(round(meta.origin_x + lx1 * inv_s))))
+        py1 = max(0, min(img_h - 1, int(round(meta.origin_y + ly1 * inv_s))))
+        px2 = max(px1 + 1, min(img_w, int(round(meta.origin_x + lx2 * inv_s))))
+        py2 = max(py1 + 1, min(img_h, int(round(meta.origin_y + ly2 * inv_s))))
+        clipped = (lx1 <= edge_tol) or (ly1 <= edge_tol) or (lx2 >= cw - edge_tol) or (ly2 >= ch - edge_tol)
+        if not _belongs_to_sibling_bubble((px1, py1, px2, py2), own_bbox, nearby, crop_edge_clipped=clipped):
+            kept_h.append(box)
+
+    kept_f: List[Any] = []
+    for quad in f_boxes:
+        try:
+            xs = [float(pt[0]) for pt in quad]
+            ys = [float(pt[1]) for pt in quad]
+            lx1, lx2, ly1, ly2 = min(xs), max(xs), min(ys), max(ys)
+            px1 = max(0, min(img_w - 1, int(round(meta.origin_x + lx1 * inv_s))))
+            py1 = max(0, min(img_h - 1, int(round(meta.origin_y + ly1 * inv_s))))
+            px2 = max(px1 + 1, min(img_w, int(round(meta.origin_x + lx2 * inv_s))))
+            py2 = max(py1 + 1, min(img_h, int(round(meta.origin_y + ly2 * inv_s))))
+            clipped = (lx1 <= edge_tol) or (ly1 <= edge_tol) or (lx2 >= cw - edge_tol) or (ly2 >= ch - edge_tol)
+            if not _belongs_to_sibling_bubble((px1, py1, px2, py2), own_bbox, nearby, crop_edge_clipped=clipped):
+                kept_f.append(quad)
+        except Exception:
+            kept_f.append(quad)
+
+    return kept_h, kept_f
 
 
 def _is_accepted_easyocr_line(text: str, conf: float) -> bool:
@@ -683,12 +847,17 @@ class OCRService:
         lang: str,
         img_w: int,
         img_h: int,
+        own_bbox: Optional[Sequence[int]] = None,
+        sibling_bboxes: Optional[Sequence[Sequence[int]]] = None,
     ) -> Tuple[str, List[List[int]], Optional[float]]:
         """Run shared CRAFT + EasyOCR recognizer on a single crop, returning (raw_text, page_ocr_boxes, ocr_conf)."""
         crop = meta.crop
         is_dark = _is_dark_crop(crop)
         is_cjk = lang in {"ja", "zh"}
         img_grey, h_boxes, f_boxes = self._detect_text_boxes(crop, is_dark=is_dark)
+        h_boxes, f_boxes = _filter_sibling_craft_boxes(
+            h_boxes, f_boxes, meta, own_bbox, sibling_bboxes, img_w, img_h
+        )
         results = self._recognize_boxes(lang, img_grey, h_boxes, f_boxes)
         raw_text = _sort_easyocr_lines(results, is_cjk=is_cjk)
         ocr_conf = _compute_easyocr_confidence(results)
@@ -707,6 +876,9 @@ class OCRService:
                 alt_arr, alt_grey = reformat_input(np.array(alt_img))
                 ah_agg, af_agg = detector.detect(alt_arr, reformat=False)
                 ah, af = list(ah_agg[0]), list(af_agg[0])
+                ah, af = _filter_sibling_craft_boxes(
+                    ah, af, meta, own_bbox, sibling_bboxes, img_w, img_h
+                )
                 alt_results = self._recognize_boxes(lang, alt_grey, ah, af)
                 alt_text = _sort_easyocr_lines(alt_results, is_cjk=is_cjk)
                 if is_meaningful_text(alt_text):
@@ -766,6 +938,7 @@ class OCRService:
         crop_metas: Dict[int, _CropMeta],
         img_w: int,
         img_h: int,
+        extra_sibling_bboxes: Optional[Sequence[Sequence[int]]] = None,
     ) -> Tuple[str, str, Dict[int, str], Dict[int, List[List[int]]], Dict[int, Optional[float]]]:
         """Auto-detect whether the page is Korean ('ko'), Japanese ('ja'), Chinese ('zh'), or English ('en').
 
@@ -787,11 +960,16 @@ class OCRService:
 
         probes: List[_ProbeBubble] = []
         cached_boxes: Dict[int, List[List[int]]] = {}
+        extra_list = list(extra_sibling_bboxes or [])
 
         for idx in ranked_indices:
             meta = crop_metas[idx]
             is_dark = _is_dark_crop(meta.crop)
             img_grey, h_boxes, f_boxes = self._detect_text_boxes(meta.crop, is_dark=is_dark)
+            siblings = [b.bbox for j, b in enumerate(bubbles) if j != idx] + extra_list
+            h_boxes, f_boxes = _filter_sibling_craft_boxes(
+                h_boxes, f_boxes, meta, bubbles[idx].bbox, siblings, img_w, img_h
+            )
             vertical = _is_vertical_bubble_layout(meta.crop.size, h_boxes, f_boxes)
             probe_h = _slice_vertical_boxes_for_probe(h_boxes, img_grey.shape[0]) if vertical else h_boxes
             cached_boxes[idx] = _boxes_to_page_coords(h_boxes, f_boxes, meta, img_w, img_h)
@@ -897,6 +1075,7 @@ class OCRService:
         image: Image.Image,
         bubbles: List[BubbleResult],
         source_lang: str = "auto",
+        extra_sibling_bboxes: Optional[Sequence[Sequence[int]]] = None,
     ) -> Tuple[float, Optional[str]]:
         """Populate ocr_text, normalized_text, ocr_boxes, and skipped flags in-place.
 
@@ -906,11 +1085,16 @@ class OCRService:
         t0 = time.perf_counter()
         rgb = image.convert("RGB")
         img_w, img_h = rgb.size
+        extra_list = list(extra_sibling_bboxes or [])
 
         if source_lang != "auto":
-            for bubble in bubbles:
+            for idx, bubble in enumerate(bubbles):
                 meta = _prepare_bubble_crop_with_meta(rgb, bubble.bbox)
-                if not has_interior_text_strokes(meta.crop):
+                if not has_interior_text_strokes(
+                    meta.crop,
+                    bbox_in_crop=meta.bbox_in_crop,
+                    clipped_edges=meta.clipped_edges,
+                ):
                     bubble.ocr_text = ""
                     bubble.normalized_text = ""
                     bubble.ocr_boxes = []
@@ -929,7 +1113,15 @@ class OCRService:
                     if recog_lang == "en" and self._get_easyocr_recognizer("en") is None:
                         if self._get_easyocr_recognizer("ko") is not None:
                             recog_lang = "ko"
-                    raw_text, page_boxes, ocr_conf = self._run_easyocr_crop_with_boxes(meta, recog_lang, img_w, img_h)
+                    siblings = [b.bbox for j, b in enumerate(bubbles) if j != idx] + extra_list
+                    raw_text, page_boxes, ocr_conf = self._run_easyocr_crop_with_boxes(
+                        meta,
+                        recog_lang,
+                        img_w,
+                        img_h,
+                        own_bbox=bubble.bbox,
+                        sibling_bboxes=siblings,
+                    )
                     normalized = normalize_english_comic_text(raw_text) if source_lang == "en" else raw_text
 
                 bubble.ocr_text = raw_text
@@ -950,7 +1142,11 @@ class OCRService:
         crop_metas: Dict[int, _CropMeta] = {}
         for idx, bubble in enumerate(bubbles):
             meta = _prepare_bubble_crop_with_meta(rgb, bubble.bbox)
-            if has_interior_text_strokes(meta.crop):
+            if has_interior_text_strokes(
+                meta.crop,
+                bbox_in_crop=meta.bbox_in_crop,
+                clipped_edges=meta.clipped_edges,
+            ):
                 crop_metas[idx] = meta
             else:
                 bubble.ocr_text = ""
@@ -964,7 +1160,7 @@ class OCRService:
             return round((time.perf_counter() - t0) * 1000.0, 2), None
 
         detected_lang, engine_key, cached_texts, cached_boxes, cached_confs = self._detect_page_language_ko_ja_zh_en(
-            bubbles, crop_metas, img_w, img_h
+            bubbles, crop_metas, img_w, img_h, extra_sibling_bboxes=extra_list
         )
 
         for idx, meta in crop_metas.items():
@@ -978,7 +1174,15 @@ class OCRService:
                 page_boxes = cached_boxes.get(idx, [])
                 ocr_conf = None
             else:
-                raw_text, page_boxes, ocr_conf = self._run_easyocr_crop_with_boxes(meta, engine_key, img_w, img_h)
+                siblings = [b.bbox for j, b in enumerate(bubbles) if j != idx] + extra_list
+                raw_text, page_boxes, ocr_conf = self._run_easyocr_crop_with_boxes(
+                    meta,
+                    engine_key,
+                    img_w,
+                    img_h,
+                    own_bbox=bubble.bbox,
+                    sibling_bboxes=siblings,
+                )
 
             normalized = normalize_english_comic_text(raw_text) if detected_lang == "en" else raw_text
             bubble.ocr_text = raw_text

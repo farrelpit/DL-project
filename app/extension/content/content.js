@@ -1558,20 +1558,64 @@
     return { prevEl, nextEl };
   }
 
-  function updatePanelBubblesAfterSeam(st, replacedIds, addedBubbles, includeAdded) {
+  function updatePanelBubblesAfterSeam(st, replacedIds, addedBubbles, includeAdded, detectedLang) {
     const dropSet = new Set((replacedIds || []).map((id) => Number(id)));
     const kept = (st.bubbles || []).filter((b) => !dropSet.has(Number(b.id)));
     const nextBubbles = includeAdded
       ? kept.concat((addedBubbles || []).map((b) => ({ ...b, seam_repaired: true })))
       : kept;
+    nextBubbles.sort((a, b) => {
+      const ay = Array.isArray(a.bbox) ? Number(a.bbox[1] || 0) : 0;
+      const by = Array.isArray(b.bbox) ? Number(b.bbox[1] || 0) : 0;
+      if (Math.abs(ay - by) > 12) return ay - by;
+      const ax = Array.isArray(a.bbox) ? Number(a.bbox[0] || 0) : 0;
+      const bx = Array.isArray(b.bbox) ? Number(b.bbox[0] || 0) : 0;
+      return ax - bx;
+    });
     st.bubbles = nextBubbles.map((b, idx) => ({ ...b, id: idx + 1 }));
     if (st.telemetry) {
+      const translatedCount = st.bubbles.filter((b) => !b.skipped).length;
       st.telemetry = {
         ...st.telemetry,
         bubbles_detected: st.bubbles.length,
-        bubbles_translated: st.bubbles.filter((b) => !b.skipped).length,
+        bubbles_translated: translatedCount,
+        bubbles_skipped: st.bubbles.length - translatedCount,
+        ...(detectedLang && kept.length === 0 ? { detected_source_lang: detectedLang } : {}),
       };
     }
+  }
+
+  function extractReliablePanelLangHint(st, side) {
+    const lang = st?.telemetry?.detected_source_lang;
+    if (!lang || !["ja", "ko", "zh", "en"].includes(lang)) return null;
+    const imgH = Number(st?.telemetry?.image_height || 0);
+    const bubbles = st?.bubbles || [];
+    // Only trust a panel's auto-detected language if it came from >= 1 non-skipped INTERIOR bubble
+    // (not touching the seam edge where sliced glyphs frequently trigger wrong language fallback).
+    const interior = bubbles.filter((b) => {
+      if (!b || b.skipped || !Array.isArray(b.bbox) || b.bbox.length !== 4) return false;
+      if (side === "top") return imgH > 0 ? b.bbox[3] < imgH - 18 : true;
+      return b.bbox[1] > 18;
+    });
+    if (!interior.length) return null;
+    const ocrConfs = interior
+      .map((b) => (b.ocr_confidence !== null && b.ocr_confidence !== undefined ? Number(b.ocr_confidence) : NaN))
+      .filter((n) => Number.isFinite(n));
+    const avgOcr = ocrConfs.length ? ocrConfs.reduce((a, b) => a + b, 0) / ocrConfs.length : null;
+    if (avgOcr !== null && avgOcr < 0.65) return null;
+    return { lang, count: interior.length, avgOcr: avgOcr ?? 0.7 };
+  }
+
+  function pickReliableSeamLangHint(stTop, stBot) {
+    const topHint = extractReliablePanelLangHint(stTop, "top");
+    const botHint = extractReliablePanelLangHint(stBot, "bottom");
+    if (topHint && botHint) {
+      // If both panels have strong interior bubbles and agree, reuse the hint; if they disagree, run fresh auto-detect.
+      return topHint.lang === botHint.lang ? topHint.lang : "";
+    }
+    if (topHint) return topHint.lang;
+    if (botHint) return botHint.lang;
+    return "";
   }
 
   async function maybeStitchSeamPair(topEl, botEl) {
@@ -1610,8 +1654,7 @@
         extractPanelPayload(botEl, stBot),
       ]);
 
-      const hintSourceLang =
-        stTop.telemetry?.detected_source_lang || stBot.telemetry?.detected_source_lang || "";
+      const hintSourceLang = pickReliableSeamLangHint(stTop, stBot);
 
       const res = await sendBg("CBT_TRANSLATE_SEAM", {
         topImageDataUrl: topPayload.imageDataUrl || null,
@@ -1708,8 +1751,22 @@
         stBot.debugB64 = botDbg;
       }
 
-      updatePanelBubblesAfterSeam(stTop, res.replaced_top_bubble_ids, res.seam_bubbles, true);
-      updatePanelBubblesAfterSeam(stBot, res.replaced_bottom_bubble_ids, res.seam_bubbles, false);
+      const topAdded = Array.isArray(res.top_added_bubbles) ? res.top_added_bubbles : res.seam_bubbles;
+      const botAdded = Array.isArray(res.bottom_added_bubbles) ? res.bottom_added_bubbles : [];
+      updatePanelBubblesAfterSeam(
+        stTop,
+        res.replaced_top_bubble_ids,
+        topAdded,
+        Boolean(topAdded && topAdded.length),
+        res.detected_source_lang
+      );
+      updatePanelBubblesAfterSeam(
+        stBot,
+        res.replaced_bottom_bubble_ids,
+        botAdded,
+        botAdded.length > 0,
+        res.detected_source_lang
+      );
 
       if (stTop.viewMode !== "original") {
         applyPanelDisplay(topEl, stTop.viewMode);

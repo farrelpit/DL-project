@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageDraw
 
 APP_DIR = Path(__file__).resolve().parent.parent
 if str(APP_DIR) not in sys.path:
@@ -30,8 +30,20 @@ from backend.services.detector import (
     suppress_nested_boxes,
 )
 from backend.services.inpainting import inpainting_service
-from backend.services.ocr import analyze_text_script, is_meaningful_text, normalize_english_comic_text
-from backend.services.pipeline import decode_image_b64, encode_image_b64
+from backend.services.ocr import (
+    _filter_sibling_craft_boxes,
+    _prepare_bubble_crop_with_meta,
+    analyze_text_script,
+    has_interior_text_strokes,
+    is_meaningful_text,
+    normalize_english_comic_text,
+)
+from backend.services.pipeline import (
+    _build_half_patch_rects,
+    _collect_seam_cluster,
+    decode_image_b64,
+    encode_image_b64,
+)
 from backend.services.renderer import renderer_service
 
 
@@ -105,7 +117,77 @@ def test_ocr_helpers() -> None:
     assert [b.bbox[0] for b in reordered_rtl] == [500, 65] and [b.id for b in reordered_rtl] == [1, 2]
     reordered_ltr = reorder_bubbles_reading_order(reordered_rtl, source_lang="ko")
     assert [b.bbox[0] for b in reordered_ltr] == [65, 500] and [b.id for b in reordered_ltr] == [1, 2]
-    print("[PASS] OCR text helpers (empty-OCR fail-safe, ALL-CAPS normalization, JA/KO/ZH/EN auto-detect)")
+
+    # Edge-clipped dark bubble with cut-off text hugging bottom edge vs blank negative control
+    edge_canvas = Image.new("RGB", (400, 200), (255, 255, 255))
+    d_edge = ImageDraw.Draw(edge_canvas)
+    d_edge.rectangle([50, 120, 350, 200], fill=(0, 0, 0), outline=(255, 255, 255), width=2)
+    meta_blank = _prepare_bubble_crop_with_meta(edge_canvas, [50, 120, 350, 200])
+    assert not has_interior_text_strokes(meta_blank.crop, meta_blank.bbox_in_crop, meta_blank.clipped_edges)
+    d_edge.rectangle([110, 182, 290, 199], fill=(245, 245, 245))
+    meta_text = _prepare_bubble_crop_with_meta(edge_canvas, [50, 120, 350, 200])
+    assert has_interior_text_strokes(meta_text.crop, meta_text.bbox_in_crop, meta_text.clipped_edges)
+
+    # Overlapping sibling CRAFT box filtering (prevents padding bleed into adjacent overlapping bubble)
+    b1_box = [106, 301, 402, 493]
+    b2_box = [228, 435, 565, 657]
+    dummy_strip = Image.new("RGB", (690, 760), (0, 0, 0))
+    meta_b1 = _prepare_bubble_crop_with_meta(dummy_strip, b1_box)
+    ox, oy = meta_b1.origin_x, meta_b1.origin_y
+    kept_h, _ = _filter_sibling_craft_boxes(
+        [
+            [156 - ox, 353 - ox, 360 - oy, 395 - oy],  # own line 1
+            [191 - ox, 353 - ox, 400 - oy, 435 - oy],  # own line 2
+            [293 - ox, 412 - ox, 484 - oy, 503 - oy],  # leaked from b2 in bottom crop pad
+        ],
+        [],
+        meta_b1,
+        b1_box,
+        [b2_box],
+        690,
+        760,
+    )
+    assert len(kept_h) == 2, f"Expected sibling leak box to be dropped, got {kept_h}"
+
+    # Seam cluster coupling + safe half-patch rects (coupled neighbor included, unrelated corner bubble untouched)
+    cluster_bubbles = [
+        BubbleResult(id=1, bbox=b1_box, confidence=0.94),
+        BubbleResult(id=2, bbox=b2_box, confidence=0.96),
+        BubbleResult(id=3, bbox=[110, 520, 210, 640], confidence=0.90),  # unrelated bubble in L-corner
+    ]
+    sel_idx, cross_idx, wider = _collect_seam_cluster(
+        cluster_bubbles,
+        seam_y=380,
+        strip_h=760,
+        has_outer_top_clip=True,
+        has_outer_bot_clip=True,
+    )
+    assert sel_idx == [0, 1] and cross_idx == [0] and not wider, (sel_idx, cross_idx, wider)
+
+    # Unrelated non-seam bubble overlapping only corner of half_box must NOT be swallowed if not coupled
+    _, rep_only1 = _build_half_patch_rects(
+        half_boxes=[(106, 380, 402, 493)],
+        existing_bubbles=[(1, (105, 380, 403, 494)), (2, (228, 435, 567, 657))],
+        min_y=380,
+        max_y=760,
+        max_x=690,
+        seam_y=380,
+        is_top_half=False,
+    )
+    assert rep_only1 == [1], f"Non-seam neighbor bubble 2 must not be swallowed: {rep_only1}"
+
+    # Coupled pair patches must keep L-corner bubble 3 untouched
+    rects_l, rep_l = _build_half_patch_rects(
+        half_boxes=[(106, 380, 402, 493), (228, 435, 565, 657)],
+        existing_bubbles=[(1, (105, 380, 403, 494)), (2, (228, 435, 567, 657)), (3, (110, 520, 210, 640))],
+        min_y=380,
+        max_y=760,
+        max_x=690,
+        seam_y=380,
+        is_top_half=False,
+    )
+    assert set(rep_l) == {1, 2} and len(rects_l) == 2, (rects_l, rep_l)
+    print("[PASS] OCR text helpers & seam-overlap guards (edge-clipped strokes, sibling CRAFT filter, L-corner patch safety)")
 
 
 async def _verify_api_and_rerender(clean_img: Image.Image, bubbles: list[BubbleResult]) -> None:

@@ -215,9 +215,14 @@ def _rect_area(r: Tuple[int, int, int, int]) -> int:
     return max(0, r[2] - r[0]) * max(0, r[3] - r[1])
 
 
-def _merge_overlapping_rects(rects: List[Tuple[int, int, int, int]]) -> List[Tuple[int, int, int, int]]:
+def _merge_overlapping_rects(
+    rects: List[Tuple[int, int, int, int]],
+    avoid_rects: Optional[List[Tuple[int, int, int, int]]] = None,
+) -> List[Tuple[int, int, int, int]]:
+    """Merge overlapping patch rects only when union does not intrude into unrelated bubbles or bloat L-shapes."""
     if len(rects) <= 1:
         return list(rects)
+    avoid = avoid_rects or []
     merged = list(rects)
     changed = True
     while changed:
@@ -226,16 +231,24 @@ def _merge_overlapping_rects(rects: List[Tuple[int, int, int, int]]) -> List[Tup
         for r in merged:
             placed = False
             for idx, existing in enumerate(out):
-                if _rect_intersection(existing, r) > 0:
-                    out[idx] = (
-                        min(existing[0], r[0]),
-                        min(existing[1], r[1]),
-                        max(existing[2], r[2]),
-                        max(existing[3], r[3]),
-                    )
-                    placed = True
-                    changed = True
-                    break
+                inter = _rect_intersection(existing, r)
+                if inter <= 0:
+                    continue
+                cand = (
+                    min(existing[0], r[0]),
+                    min(existing[1], r[1]),
+                    max(existing[2], r[2]),
+                    max(existing[3], r[3]),
+                )
+                if any(_rect_intersection(cand, av) > 0 for av in avoid):
+                    continue
+                exact_union_area = max(1, _rect_area(existing) + _rect_area(r) - inter)
+                if _rect_area(cand) > int(exact_union_area * 1.25):
+                    continue
+                out[idx] = cand
+                placed = True
+                changed = True
+                break
             if not placed:
                 out.append(r)
         merged = out
@@ -254,12 +267,15 @@ def _build_half_patch_rects(
     """Compute clean patch rects on one side of a seam, erasing overlapping old half-bubbles safely."""
     replaced_ids: List[int] = []
     replaced_set = set()
-    raw_rects: List[Tuple[int, int, int, int]] = []
+    raw_entries: List[Tuple[Tuple[int, int, int, int], bool]] = []
 
     for hb in half_boxes:
+        orig_x1, orig_y1, orig_x2, orig_y2 = hb
         px1, py1, px2, py2 = hb
         hb_area = max(1, _rect_area(hb))
-        hb_w = max(1, px2 - px1)
+        hb_w = max(1, orig_x2 - orig_x1)
+        hb_touches_seam = (seam_y - orig_y2 <= 8) if is_top_half else (orig_y1 - seam_y <= 8)
+
         for old_id, ob in existing_bubbles:
             ox1, oy1, ox2, oy2 = ob
             # Clip old box to this seam strip half
@@ -271,10 +287,24 @@ def _build_half_patch_rects(
                 continue
             clipped_ob = (cx1, cy1, cx2, cy2)
             inter = _rect_intersection(hb, clipped_ob)
-            x_ov = max(0, min(px2, cx2) - max(px1, cx1)) / float(min(hb_w, max(1, cx2 - cx1)))
-            near_seam = (seam_y - cy2 <= 28) if is_top_half else (cy1 - seam_y <= 28)
-            min_area = max(1, min(hb_area, _rect_area(clipped_ob)))
-            if (inter / float(min_area) >= 0.20) or (x_ov >= 0.45 and near_seam and inter > 0):
+            if inter <= 0:
+                continue
+            ob_area = max(1, _rect_area(clipped_ob))
+            union_area = max(1, hb_area + ob_area - inter)
+            iou = inter / float(union_area)
+            ios_ob = inter / float(ob_area)
+            min_area = max(1, min(hb_area, ob_area))
+            x_ov = max(0, min(orig_x2, cx2) - max(orig_x1, cx1)) / float(max(1, min(hb_w, cx2 - cx1)))
+            ob_near_seam = (seam_y - cy2 <= 28) if is_top_half else (cy1 - seam_y <= 28)
+
+            same_bubble = (iou >= 0.35) or (ios_ob >= 0.55)
+            seam_half_match = (
+                hb_touches_seam
+                and ob_near_seam
+                and x_ov >= 0.50
+                and (inter / float(min_area) >= 0.25)
+            )
+            if same_bubble or seam_half_match:
                 px1 = min(px1, cx1)
                 py1 = min(py1, cy1)
                 px2 = max(px2, cx2)
@@ -283,10 +313,15 @@ def _build_half_patch_rects(
                     replaced_set.add(old_id)
                     replaced_ids.append(old_id)
 
+        raw_entries.append(((px1, py1, px2, py2), hb_touches_seam))
+
+    avoid_rects = [ob for old_id, ob in existing_bubbles if old_id not in replaced_set]
+    raw_rects: List[Tuple[int, int, int, int]] = []
+    for (px1, py1, px2, py2), hb_touches_seam in raw_entries:
         # Small pad to cleanly cover antialiased text edges & debug labels without hitting unrelated bubbles
         pad_x = 4
-        pad_top = 26 if is_top_half else 0
-        pad_bot = 0 if is_top_half else 4
+        pad_top = 26 if (is_top_half or not hb_touches_seam) else 0
+        pad_bot = 0 if (is_top_half and hb_touches_seam) else 4
         cand = (
             max(0, px1 - pad_x),
             max(min_y, py1 - pad_top),
@@ -294,22 +329,102 @@ def _build_half_patch_rects(
             min(max_y, py2 + pad_bot),
         )
         # Ensure padding never intrudes into unrelated existing bubbles on this half
-        for old_id, ob in existing_bubbles:
-            if old_id in replaced_set:
-                continue
-            if _rect_intersection(cand, ob) > 0:
-                cand = (
-                    max(0, px1 - 2),
-                    max(min_y, py1 - (2 if is_top_half else 0)),
-                    min(max_x, px2 + 2),
-                    min(max_y, py2 + (0 if is_top_half else 2)),
-                )
-                break
+        if any(_rect_intersection(cand, ob) > 0 for ob in avoid_rects):
+            cand = (
+                max(0, px1 - 2),
+                max(min_y, py1 - (2 if (is_top_half or not hb_touches_seam) else 0)),
+                min(max_x, px2 + 2),
+                min(max_y, py2 + (0 if (is_top_half and hb_touches_seam) else 2)),
+            )
+        if any(_rect_intersection(cand, ob) > 0 for ob in avoid_rects):
+            cand = (
+                max(0, px1),
+                max(min_y, py1),
+                min(max_x, px2),
+                min(max_y, py2),
+            )
 
         if cand[2] > cand[0] and cand[3] > cand[1]:
             raw_rects.append(cand)
 
-    return _merge_overlapping_rects(raw_rects), replaced_ids
+    return _merge_overlapping_rects(raw_rects, avoid_rects=avoid_rects), replaced_ids
+
+
+def _boxes_coupled(a: List[int], b: List[int], pad: int = 6) -> bool:
+    """Return True if two bounding boxes overlap or touch within `pad` pixels."""
+    return (min(a[2], b[2]) + pad > max(a[0], b[0])) and (min(a[3], b[3]) + pad > max(a[1], b[1]))
+
+
+def _collect_seam_cluster(
+    all_bubbles: List[BubbleResult],
+    seam_y: int,
+    strip_h: int,
+    has_outer_top_clip: bool,
+    has_outer_bot_clip: bool,
+    seam_margin: int = 4,
+    couple_pad: int = 6,
+) -> Tuple[List[int], List[int], bool]:
+    """Find seam-crossing bubbles plus any overlapping/touching sibling bubbles coupled to them."""
+    crossing_indices = [
+        idx
+        for idx, b in enumerate(all_bubbles)
+        if b.bbox[1] < (seam_y - seam_margin) and b.bbox[3] > (seam_y + seam_margin)
+    ]
+    if not crossing_indices:
+        return [], [], False
+
+    selected = set(crossing_indices)
+    needs_wider_band = False
+    changed = True
+    while changed:
+        changed = False
+        for j, cand in enumerate(all_bubbles):
+            if j in selected:
+                continue
+            if not any(_boxes_coupled(all_bubbles[i].bbox, cand.bbox, pad=couple_pad) for i in selected):
+                continue
+            hits_outer_top = has_outer_top_clip and cand.bbox[1] <= 4
+            hits_outer_bot = has_outer_bot_clip and cand.bbox[3] >= strip_h - 4
+            if hits_outer_top or hits_outer_bot:
+                needs_wider_band = True
+                continue
+            selected.add(j)
+            changed = True
+
+    return sorted(selected), crossing_indices, needs_wider_band
+
+
+def _remap_bubble_to_panel(
+    bubble: BubbleResult,
+    new_id: int,
+    offset_y: int,
+    scale_x: float,
+    panel_w: int,
+    panel_h: int,
+    is_top: bool,
+) -> BubbleResult:
+    """Clone a seam-strip BubbleResult into target top or bottom panel coordinates."""
+    def _map_box(box: List[int]) -> List[int]:
+        if is_top:
+            x1 = max(0, min(panel_w - 1, int(box[0])))
+            y1 = max(0, min(panel_h - 1, int(box[1]) + offset_y))
+            x2 = max(x1 + 1, min(panel_w, int(box[2])))
+            y2 = max(y1 + 1, min(panel_h, int(box[3]) + offset_y))
+        else:
+            x1 = max(0, min(panel_w - 1, int(round(int(box[0]) / scale_x))))
+            y1 = max(0, min(panel_h - 1, int(round((int(box[1]) - offset_y) / scale_x))))
+            x2 = max(x1 + 1, min(panel_w, int(round(int(box[2]) / scale_x))))
+            y2 = max(y1 + 1, min(panel_h, int(round((int(box[3]) - offset_y) / scale_x))))
+        return [x1, y1, x2, y2]
+
+    cloned = bubble.model_copy(deep=True)
+    cloned.id = new_id
+    cloned.bbox = _map_box(bubble.bbox)
+    if bubble.text_box and len(bubble.text_box) == 4:
+        cloned.text_box = _map_box(bubble.text_box)
+    if bubble.ocr_boxes:
+        cloned.ocr_boxes = [_map_box(tb) for tb in bubble.ocr_boxes if len(tb) == 4]
+    return cloned
 
 
 def run_seam_translation(
@@ -332,35 +447,48 @@ def run_seam_translation(
     top_w, top_h = top_rgb.size
     bot_w, bot_h = bot_rgb.size
 
+    def _build_seam_strip(band_px_val: int) -> Tuple[Image.Image, int, int, int, int, float]:
+        tb_h = min(top_h, band_px_val)
+        ty_off = top_h - tb_h
+        t_band = top_rgb.crop((0, ty_off, top_w, top_h))
+
+        bb_h_orig = min(bot_h, band_px_val)
+        b_band = bot_rgb.crop((0, 0, bot_w, bb_h_orig))
+        b_scale_x = 1.0
+        if bot_w != top_w and bot_w > 0:
+            b_scale_x = top_w / float(bot_w)
+            bb_h = max(1, int(round(bb_h_orig * b_scale_x)))
+            b_band = b_band.resize((top_w, bb_h), Image.Resampling.LANCZOS)
+        else:
+            bb_h = bb_h_orig
+
+        s_y = tb_h
+        s_h = tb_h + bb_h
+        s_img = Image.new("RGB", (top_w, s_h))
+        s_img.paste(t_band, (0, 0))
+        s_img.paste(b_band, (0, s_y))
+        return s_img, s_y, s_h, ty_off, bb_h_orig, b_scale_x
+
     # Near-square seam strip (~1.10 aspect ratio) matches YOLOv8's 640x640 native training geometry
     # for maximum spatial detail & single-pass speed while giving ~380-520px context each side.
     band_px = max(360, min(520, int(round(top_w * 0.55))))
-    top_band_h = min(top_h, band_px)
-    top_y_offset = top_h - top_band_h
-    top_band = top_rgb.crop((0, top_y_offset, top_w, top_h))
-
-    bot_band_h_orig = min(bot_h, band_px)
-    bot_band = bot_rgb.crop((0, 0, bot_w, bot_band_h_orig))
-    bot_scale_x = 1.0
-    if bot_w != top_w and bot_w > 0:
-        bot_scale_x = top_w / float(bot_w)
-        bot_band_h = max(1, int(round(bot_band_h_orig * bot_scale_x)))
-        bot_band = bot_band.resize((top_w, bot_band_h), Image.Resampling.LANCZOS)
-    else:
-        bot_band_h = bot_band_h_orig
-
-    seam_y = top_band_h
-    strip_h = top_band_h + bot_band_h
-    seam_img = Image.new("RGB", (top_w, strip_h))
-    seam_img.paste(top_band, (0, 0))
-    seam_img.paste(bot_band, (0, seam_y))
+    seam_img, seam_y, strip_h, top_y_offset, bot_band_h_orig, bot_scale_x = _build_seam_strip(band_px)
 
     valid_hints = {"ja", "ko", "zh", "en"}
-    effective_lang = (
-        hint_source_lang
-        if (source_lang == "auto" and hint_source_lang in valid_hints)
-        else source_lang
+    # Guard against stale/hallucinated language hints from panels whose ONLY bubbles touched the seam edge
+    has_interior_evidence = any(
+        isinstance(item.get("bbox"), list) and len(item["bbox"]) == 4 and int(item["bbox"][3]) < top_h - 18
+        for item in (top_existing_bubbles or [])
+    ) or any(
+        isinstance(item.get("bbox"), list) and len(item["bbox"]) == 4 and int(item["bbox"][1]) > 18
+        for item in (bottom_existing_bubbles or [])
     )
+    use_hint = (
+        source_lang == "auto"
+        and hint_source_lang in valid_hints
+        and (has_interior_evidence or (not top_existing_bubbles and not bottom_existing_bubbles))
+    )
+    effective_lang = hint_source_lang if use_hint else source_lang
 
     # Stage 1: Detect bubbles on stitched seam band (edge filter disabled so edge context isn't dropped)
     det = detector_service.detect(
@@ -370,16 +498,42 @@ def run_seam_translation(
         filter_edge=False,
         source_lang=effective_lang,
     )
+    total_detect_ms = det.detect_ms
 
-    # Keep ONLY bubbles that genuinely cross the seam line y = seam_y
+    # Collect seam-crossing bubbles plus any overlapping/coupled sibling bubbles so patching
+    # never clobbers an overlapping neighbor (e.g. stepped/connected narration boxes).
     seam_margin = 4
-    seam_bubbles: List[BubbleResult] = [
-        b
-        for b in det.bubbles
-        if b.bbox[1] < (seam_y - seam_margin) and b.bbox[3] > (seam_y + seam_margin)
-    ]
+    selected_indices, crossing_indices, needs_wider = _collect_seam_cluster(
+        det.bubbles,
+        seam_y=seam_y,
+        strip_h=strip_h,
+        has_outer_top_clip=(top_y_offset > 0),
+        has_outer_bot_clip=(bot_band_h_orig < bot_h),
+        seam_margin=seam_margin,
+    )
 
-    if not seam_bubbles:
+    if needs_wider and band_px < max(top_h, bot_h):
+        wider_band = min(max(top_h, bot_h), band_px + 280)
+        if wider_band > band_px:
+            seam_img, seam_y, strip_h, top_y_offset, bot_band_h_orig, bot_scale_x = _build_seam_strip(wider_band)
+            det = detector_service.detect(
+                image=seam_img,
+                model_id=model_id,
+                conf_threshold=conf_threshold,
+                filter_edge=False,
+                source_lang=effective_lang,
+            )
+            total_detect_ms = round(total_detect_ms + det.detect_ms, 2)
+            selected_indices, crossing_indices, _ = _collect_seam_cluster(
+                det.bubbles,
+                seam_y=seam_y,
+                strip_h=strip_h,
+                has_outer_top_clip=(top_y_offset > 0),
+                has_outer_bot_clip=(bot_band_h_orig < bot_h),
+                seam_margin=seam_margin,
+            )
+
+    if not crossing_indices:
         return TranslateSeamResponse(
             seam_updated=False,
             top_image_width=top_w,
@@ -387,13 +541,18 @@ def run_seam_translation(
             bottom_image_width=bot_w,
             bottom_image_height=bot_h,
             detected_source_lang=effective_lang if effective_lang in valid_hints else None,
-            detect_ms=det.detect_ms,
+            detect_ms=total_detect_ms,
             total_ms=round((time.perf_counter() - t_total) * 1000.0, 2),
             model_used=det.model_used,
             device=det.device,
         )
 
-    # Re-index seam bubbles 1..k cleanly
+    selected_set = set(selected_indices)
+    seam_bubbles: List[BubbleResult] = [det.bubbles[i] for i in selected_indices]
+    crossing_obj_ids = {id(det.bubbles[i]) for i in crossing_indices}
+    other_context_bboxes = [det.bubbles[i].bbox for i in range(len(det.bubbles)) if i not in selected_set]
+
+    # Re-index seam cluster bubbles 1..k cleanly
     for idx, b in enumerate(seam_bubbles, start=1):
         b.id = idx
 
@@ -414,12 +573,14 @@ def run_seam_translation(
             seam_img,
             seam_bubbles,
             source_lang=effective_lang,
+            extra_sibling_bboxes=other_context_bboxes,
         )
         if source_lang == "auto" and detected_lang:
             seam_bubbles = reorder_bubbles_reading_order(seam_bubbles, source_lang=detected_lang)
 
-        active_bubbles = [b for b in seam_bubbles if not b.skipped]
-        if not active_bubbles:
+        # Only repair the seam if at least one genuinely seam-crossing bubble has real text
+        active_crossing = [b for b in seam_bubbles if (id(b) in crossing_obj_ids) and not b.skipped]
+        if not active_crossing:
             return TranslateSeamResponse(
                 seam_updated=False,
                 top_image_width=top_w,
@@ -427,12 +588,29 @@ def run_seam_translation(
                 bottom_image_width=bot_w,
                 bottom_image_height=bot_h,
                 detected_source_lang=detected_lang or resolved_lang,
-                detect_ms=det.detect_ms,
+                detect_ms=total_detect_ms,
                 ocr_ms=ocr_ms,
                 total_ms=round((time.perf_counter() - t_total) * 1000.0, 2),
                 model_used=det.model_used,
                 device=det.device,
             )
+
+        # Keep active crossing bubbles + any non-skipped coupled neighbors connected to them
+        kept_active_objs = {id(b) for b in active_crossing}
+        active_candidates = [b for b in seam_bubbles if not b.skipped]
+        changed = True
+        while changed:
+            changed = False
+            for b in active_candidates:
+                if id(b) in kept_active_objs:
+                    continue
+                if any(_boxes_coupled(b.bbox, other.bbox, pad=6) for other in active_candidates if id(other) in kept_active_objs):
+                    kept_active_objs.add(id(b))
+                    changed = True
+
+        active_bubbles = [b for b in seam_bubbles if id(b) in kept_active_objs]
+        for idx, b in enumerate(active_bubbles, start=1):
+            b.id = idx
 
         translate_ms, _cache_hits, resolved_lang = translator_service.translate_bubbles(
             active_bubbles,
@@ -484,8 +662,16 @@ def run_seam_translation(
                 )
             )
 
-    top_half_boxes = [(b.bbox[0], b.bbox[1], b.bbox[2], seam_y) for b in active_bubbles]
-    bot_half_boxes = [(b.bbox[0], seam_y, b.bbox[2], b.bbox[3]) for b in active_bubbles]
+    top_half_boxes = [
+        (b.bbox[0], b.bbox[1], b.bbox[2], min(seam_y, b.bbox[3]))
+        for b in active_bubbles
+        if b.bbox[1] < seam_y
+    ]
+    bot_half_boxes = [
+        (b.bbox[0], max(seam_y, b.bbox[1]), b.bbox[2], b.bbox[3])
+        for b in active_bubbles
+        if b.bbox[3] > seam_y
+    ]
 
     top_rects, replaced_top_ids = _build_half_patch_rects(
         half_boxes=top_half_boxes,
@@ -542,11 +728,45 @@ def run_seam_translation(
             )
         )
 
+    # Partition repaired bubbles into target panels with panel-space coordinates:
+    # - Crossing bubbles + top-only coupled bubbles -> top_added_bubbles
+    # - Bottom-only coupled bubbles -> bottom_added_bubbles (so they stay on the bottom panel!)
+    top_added_bubbles: List[BubbleResult] = []
+    bottom_added_bubbles: List[BubbleResult] = []
+    for b in active_bubbles:
+        is_crossing = id(b) in crossing_obj_ids
+        if is_crossing or b.bbox[3] <= (seam_y + seam_margin):
+            top_added_bubbles.append(
+                _remap_bubble_to_panel(
+                    b,
+                    new_id=len(top_added_bubbles) + 1,
+                    offset_y=top_y_offset,
+                    scale_x=1.0,
+                    panel_w=top_w,
+                    panel_h=top_h,
+                    is_top=True,
+                )
+            )
+        else:
+            bottom_added_bubbles.append(
+                _remap_bubble_to_panel(
+                    b,
+                    new_id=len(bottom_added_bubbles) + 1,
+                    offset_y=seam_y,
+                    scale_x=bot_scale_x,
+                    panel_w=bot_w,
+                    panel_h=bot_h,
+                    is_top=False,
+                )
+            )
+
     return TranslateSeamResponse(
         seam_updated=True,
         top_patches=top_patches,
         bottom_patches=bot_patches,
         seam_bubbles=active_bubbles,
+        top_added_bubbles=top_added_bubbles,
+        bottom_added_bubbles=bottom_added_bubbles,
         replaced_top_bubble_ids=replaced_top_ids,
         replaced_bottom_bubble_ids=replaced_bot_ids,
         top_image_width=top_w,
@@ -554,7 +774,7 @@ def run_seam_translation(
         bottom_image_width=bot_w,
         bottom_image_height=bot_h,
         detected_source_lang=resolved_lang,
-        detect_ms=det.detect_ms,
+        detect_ms=total_detect_ms,
         ocr_ms=ocr_ms,
         translate_ms=translate_ms,
         inpaint_ms=inpaint_ms,

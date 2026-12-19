@@ -136,6 +136,8 @@ class TranslateSeamResponse(BaseModel):
     top_patches: List[SeamPatch] = Field(default_factory=list)
     bottom_patches: List[SeamPatch] = Field(default_factory=list)
     seam_bubbles: List[BubbleResult] = Field(default_factory=list)
+    top_added_bubbles: List[BubbleResult] = Field(default_factory=list)
+    bottom_added_bubbles: List[BubbleResult] = Field(default_factory=list)
     replaced_top_bubble_ids: List[int] = Field(default_factory=list)
     replaced_bottom_bubble_ids: List[int] = Field(default_factory=list)
     top_image_width: int = 0
