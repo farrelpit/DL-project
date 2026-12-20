@@ -24,7 +24,7 @@ LIKERT_ITEMS: List[Tuple[str, str, str]] = [
     ("q01_usability_ease", "Usability", "Q01: Kemudahan antarmuka & mulai pakai"),
     ("q02_usability_controls", "Usability", "Q02: Kemudahan kontrol bahasa/model/overlay"),
     ("q03_workflow_efficiency", "Workflow", "Q03: Efisiensi alur dibanding translate manual"),
-    ("q04_workflow_features", "Workflow", "Q04: Manfaat fitur Compare/Paste/Extension"),
+    ("q04_workflow_features", "Workflow", "Q04: Manfaat fitur Floating Bar/Auto-Translate/Seam"),
     ("q05_prediction_interp", "Prediction Interpretation", "Q05: Kejelasan Debug Overlay & confidence"),
     ("q06_visual_detection", "Visual Quality", "Q06: Ketepatan deteksi speech bubble"),
     ("q07_visual_inpaint_render", "Visual Quality", "Q07: Kebersihan inpainting & kerapian render"),

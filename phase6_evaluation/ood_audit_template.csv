@@ -1,0 +1,1 @@
+filename,domain,language,visual_challenge,source_note,model_evaluated,actual_bubbles_gt,detected_bubbles,true_positives_tp,missed_bubbles_fn,false_positives_fp,ocr_quality_1_5,inpaint_quality_1_5,render_quality_1_5,translation_quality_1_5,overall_pass,failure_mode_notes
