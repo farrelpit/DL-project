@@ -38,10 +38,30 @@ _BATCH_DELIMITER = "\n§\n"
 _QUOTE_CHARS = "\"'“”‘’「」『』"
 
 
+_CJK_PUNCT_MAP = str.maketrans(
+    {
+        "\u30fb": " · ",
+        "\u3001": ", ",
+        "\u3002": ". ",
+        "\u300c": '"',
+        "\u300d": '"',
+        "\u300e": '"',
+        "\u300f": '"',
+        "\uff01": "!",
+        "\uff1f": "?",
+        "\uff1a": ":",
+        "\uff0c": ",",
+        "\uff0e": ".",
+        "\u3000": " ",
+    }
+)
+
+
 def _clean_spurious_quotes(src_text: str, tgt_text: str) -> str:
-    """Strip outer quotation marks added by batch MT when the source bubble had no quotes."""
+    """Clean leaked CJK punctuation and strip outer quotes added by batch MT when source had none."""
     src = (src_text or "").strip()
-    tgt = (tgt_text or "").strip()
+    tgt = (tgt_text or "").translate(_CJK_PUNCT_MAP)
+    tgt = " ".join(tgt.split()).strip()
     if not tgt:
         return tgt
     src_has_quotes = (src[0] in _QUOTE_CHARS or src[-1] in _QUOTE_CHARS) if src else False

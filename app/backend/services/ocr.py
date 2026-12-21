@@ -1,14 +1,24 @@
-"""OCR Service for Japanese, Korean, Chinese, and English Comics with Auto-Detect (KO / JA / ZH / EN)."""
+"""OCR Service for Japanese, Korean, Chinese, and English Comics with Auto-Detect (KO / JA / ZH / EN).
+
+Engine routing:
+- English ('en'), Korean ('ko'), Chinese ('zh'): RapidOCR (ONNX Runtime PP-OCRv5 mobile) with
+  one shared multilingual DBNet text detector and dedicated language recognizers, plus automatic
+  fallback to EasyOCR if RapidOCR is unavailable.
+- Japanese ('ja'): manga-ocr (VisionEncoderDecoder trained specifically on vertical manga with
+  furigana), guided by fast RapidOCR vertical layout + PP-OCRv4 Japanese probing in auto mode.
+"""
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
@@ -42,13 +52,16 @@ _PRESERVED_UPPER = {
     "SFX",
 }
 
-# EasyOCR recognizer profiles (strictly Korean, English, Japanese, Chinese; all share ONE CRAFT detector)
+# EasyOCR fallback recognizer profiles (strictly Korean, English, Japanese, Chinese)
 _RECOGNIZER_LANGS: Dict[str, Tuple[str, ...]] = {
     "ko": ("ko", "en"),
     "en": ("en",),
     "ja": ("ja", "en"),
     "zh": ("ch_sim", "en"),
 }
+
+# Single glyphs frequently hallucinated on ellipsis dots ('...') or bubble borders
+_AMBIGUOUS_SINGLE_CHARS = {"0", "1", "l", "o", "O", "c", "C", "v", "V", "x", "X"}
 
 
 def is_meaningful_text(text: str) -> bool:
@@ -144,9 +157,22 @@ def has_interior_text_strokes(
 
 
 def normalize_english_comic_text(text: str) -> str:
-    """Normalize ALL-CAPS Western comic dialogue to natural sentence case for better MT quality."""
-    cleaned = re.sub(r"-\s+", "", text.strip())
-    cleaned = re.sub(r"\s+", " ", cleaned)
+    """Clean comic OCR noise and normalize ALL-CAPS Western comic dialogue to natural sentence case."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+
+    # Strip stray bubble-edge / artifact characters before words and stray underscores
+    cleaned = re.sub(r"^[~|¦_]+\s*(?=[A-Za-z0-9\"'“‘(])", "", cleaned)
+    cleaned = re.sub(r"(?<=\w)_+(?=\w|\s|$)", " ", cleaned)
+    cleaned = re.sub(r"\s*_+\s*", " ", cleaned)
+
+    # Rejoin line-break hyphenated words (e.g. "SLEEP- ING." -> "SLEEPING.", "MA- CHINE" -> "MACHINE")
+    # while leaving spaced dashes ("WAIT - NO") intact.
+    cleaned = re.sub(r"(?<=[A-Za-z])-\s+(?=[A-Za-z])", "", cleaned)
+    # Remove accidental space before punctuation (preserve spaced ellipses)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
         return ""
 
@@ -182,6 +208,66 @@ def normalize_english_comic_text(text: str) -> str:
     return sentence
 
 
+_CJK_KANJI_CLASS = r"\u3400-\u4DBF\u4E00-\u9FFF"
+_CJK_OR_KANA_CLASS = r"\u3041-\u3096\u30A1-\u30FA\u3400-\u4DBF\u4E00-\u9FFF"
+
+
+def normalize_japanese_comic_text(text: str) -> str:
+    """Fix common manga-ocr middle-dot confusions ('・' misread as degree '°' between kanji/kana)."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    cleaned = re.sub(rf"(?<=[{_CJK_OR_KANA_CLASS}])[°˚]+(?=[{_CJK_OR_KANA_CLASS}])", "・", cleaned)
+    cleaned = re.sub(rf"(?<=[{_CJK_KANJI_CLASS}])゜+(?=[{_CJK_KANJI_CLASS}])", "・", cleaned)
+    return cleaned
+
+
+def _is_low_confidence_garbled_ocr(
+    text: str,
+    ocr_conf: Optional[float],
+    det_conf: float,
+    lang: Optional[str],
+    used_rapidocr: bool = True,
+) -> bool:
+    """Reject low-confidence garbled OCR from false-positive scanlator banners / stylized SFX."""
+    if ocr_conf is None:
+        return False
+
+    # Hard floor for near-random noise
+    min_floor = 0.40 if used_rapidocr else 0.25
+    if ocr_conf < min_floor:
+        return True
+
+    # Both detector AND OCR are uncertain -> almost always FP banner / background texture
+    if det_conf < 0.55 and ocr_conf < (0.55 if used_rapidocr else 0.48):
+        return True
+
+    if lang == "en" and ocr_conf < (0.58 if used_rapidocr else 0.52):
+        words = re.findall(r"[A-Za-z0-9']+", text)
+        alpha_tokens = [w for w in words if any(c.isalpha() for c in w)]
+        if len(alpha_tokens) >= 3:
+            bad = 0
+            for tok in alpha_tokens:
+                clean = tok.replace("'", "")
+                upper = clean.upper()
+                has_digit = any(c.isdigit() for c in clean)
+                has_vowel = any(c in "AEIOUY" for c in upper)
+                if has_digit and any(c.isalpha() for c in clean):
+                    bad += 1
+                elif len(clean) == 1 and upper not in {"I", "A"}:
+                    bad += 1
+                elif len(clean) >= 2 and not has_vowel and upper not in {"TV", "HP", "MP", "XP", "HQ", "MR", "MS", "DR", "VS", "HM", "HMM", "SHH", "GRR", "TCH"}:
+                    bad += 1
+                elif re.search(r"[AEIOU]{4,}|[^AEIOUY]{5,}", upper):
+                    bad += 1
+            if (bad / float(len(alpha_tokens))) >= 0.45:
+                return True
+        elif not alpha_tokens and det_conf < 0.70 and ocr_conf < 0.65:
+            return True
+
+    return False
+
+
 @dataclass
 class _CropMeta:
     crop: Image.Image
@@ -193,10 +279,10 @@ class _CropMeta:
 
 
 def _prepare_bubble_crop_with_meta(image: Image.Image, bbox: List[int]) -> _CropMeta:
-    """Crop speech bubble with generous padding (protects tight YOLO boxes) and track exact page mapping."""
+    """Crop speech bubble with comfortable padding (protects tight YOLO boxes) and track page mapping."""
     img_w, img_h = image.size
     x1, y1, x2, y2 = bbox
-    pad = 10
+    pad = 8
     cx1 = max(0, x1 - pad)
     cy1 = max(0, y1 - pad)
     cx2 = min(img_w, x2 + pad)
@@ -224,7 +310,7 @@ def _prepare_bubble_crop_with_meta(image: Image.Image, bbox: List[int]) -> _Crop
 
 
 def _prepare_bubble_crop(image: Image.Image, bbox: List[int]) -> Image.Image:
-    """Crop speech bubble with generous padding and upscale tiny crops."""
+    """Crop speech bubble with padding and upscale tiny crops."""
     return _prepare_bubble_crop_with_meta(image, bbox).crop
 
 
@@ -268,7 +354,7 @@ def _boxes_to_page_coords(
     img_w: int,
     img_h: int,
 ) -> List[List[int]]:
-    """Map CRAFT crop-local text boxes back into page-space [x1, y1, x2, y2] coordinates."""
+    """Map crop-local text boxes (horizontal rects or 4-point quads) back into page-space [x1, y1, x2, y2]."""
     page_boxes: List[List[int]] = []
     inv_s = 1.0 / max(meta.scale, 1e-6)
 
@@ -326,7 +412,7 @@ def _belongs_to_sibling_bubble(
     sibling_bboxes: Sequence[Sequence[int]],
     crop_edge_clipped: bool = False,
 ) -> bool:
-    """Return True if a CRAFT text box detected in own_bbox's padded crop belongs to an overlapping sibling."""
+    """Return True if a text box detected in own_bbox's padded crop belongs to an overlapping sibling."""
     if not sibling_bboxes:
         return False
     tx1, ty1, tx2, ty2 = int(page_box[0]), int(page_box[1]), int(page_box[2]), int(page_box[3])
@@ -367,7 +453,7 @@ def _filter_sibling_craft_boxes(
     img_w: int,
     img_h: int,
 ) -> Tuple[List[List[int]], List[Any]]:
-    """Drop CRAFT text boxes bled from overlapping sibling bubbles to protect OCR text and inpainting."""
+    """Drop text boxes bled from overlapping sibling bubbles to protect OCR text and inpainting."""
     if not own_bbox or not sibling_bboxes or (not h_boxes and not f_boxes):
         return h_boxes, f_boxes
 
@@ -421,11 +507,7 @@ def _filter_sibling_craft_boxes(
 
 
 def _is_accepted_easyocr_line(text: str, conf: float) -> bool:
-    """Accept standard lines (conf >= 0.15) plus long Hangul/CJK lines (conf >= 0.08).
-
-    Mixed Hangul+Hanja lines (common in Korean Manhwa system windows, e.g. 궁극기(窮極技))
-    lower EasyOCR's product-of-char confidence to ~0.09-0.16 even when all Hangul is accurate.
-    """
+    """Accept EasyOCR fallback lines (conf >= 0.15) plus long Hangul/CJK lines (conf >= 0.08)."""
     if not text:
         return False
     if conf >= 0.15:
@@ -437,31 +519,101 @@ def _is_accepted_easyocr_line(text: str, conf: float) -> bool:
     return False
 
 
-def _sort_easyocr_lines(results: List[Any], is_cjk: bool = False) -> str:
-    """Order EasyOCR detections top-to-bottom, left-to-right, and join cleanly."""
-    items: List[Tuple[float, float, str]] = []
+def _is_accepted_rapidocr_line(text: str, conf: float) -> bool:
+    """High-precision acceptance gate for RapidOCR PP-OCRv5/v4 lines.
+
+    Filters out low-confidence UI icons (e.g. '-0x' window buttons at ~0.22) and
+    ellipsis-dot confusions (e.g. '.' misread as '0' at ~0.55) while preserving real
+    short comic dialogue ('I', 'OH', '아!', 'WHY?') which scores 0.85-1.00.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    alnum = [ch for ch in cleaned if ch.isalnum()]
+    non_space = [ch for ch in cleaned if not ch.isspace()]
+    if not alnum:
+        return False
+
+    counts = analyze_text_script(cleaned)
+    if len(alnum) == 1:
+        ch = alnum[0]
+        if ch in _AMBIGUOUS_SINGLE_CHARS:
+            return conf >= 0.88
+        return conf >= 0.78
+
+    if len(alnum) <= 2 and (len(alnum) / float(max(len(non_space), 1))) < 0.50:
+        return conf >= 0.65
+
+    if conf >= 0.35:
+        return True
+    if conf >= 0.28 and (counts["hangul"] >= 4 or counts["cjk"] >= 4):
+        return True
+    return False
+
+
+def _sort_ocr_lines(
+    results: List[Any],
+    is_cjk: bool = False,
+    rapidocr_mode: bool = False,
+) -> str:
+    """Order detected text lines top-to-bottom, left-to-right using vertical-overlap row clustering."""
+    accept_fn = _is_accepted_rapidocr_line if rapidocr_mode else _is_accepted_easyocr_line
+    items: List[Tuple[float, float, float, float, str]] = []
     for entry in results:
         if len(entry) < 3:
             continue
         quad, text, conf = entry[0], str(entry[1]).strip(), float(entry[2])
-        if not _is_accepted_easyocr_line(text, conf):
+        if not accept_fn(text, conf):
             continue
-        xs = [pt[0] for pt in quad]
-        ys = [pt[1] for pt in quad]
-        y_center = sum(ys) / len(ys)
-        x_center = sum(xs) / len(xs)
-        line_h = max(ys) - min(ys)
-        y_bucket = round(y_center / max(line_h * 0.65, 8.0))
-        items.append((y_bucket, x_center, text))
+        xs = [float(pt[0]) for pt in quad]
+        ys = [float(pt[1]) for pt in quad]
+        y1, y2 = min(ys), max(ys)
+        yc = (y1 + y2) * 0.5
+        xc = (min(xs) + max(xs)) * 0.5
+        items.append((y1, y2, yc, xc, text))
 
     if not items:
         return ""
 
-    items.sort(key=lambda t: (t[0], t[1]))
-    parts = [t[2] for t in items]
+    # Cluster into horizontal rows by vertical span overlap (immune to bucket-rounding flips)
+    items.sort(key=lambda t: (t[0], t[2]))
+    rows: List[List[Tuple[float, float, float, float, str]]] = []
+    row_spans: List[Tuple[float, float]] = []
+
+    for item in items:
+        y1, y2, yc, _, _ = item
+        box_h = max(y2 - y1, 1.0)
+        placed = False
+        for r_idx, (ry1, ry2) in enumerate(row_spans):
+            overlap = min(y2, ry2) - max(y1, ry1)
+            min_h = max(min(box_h, ry2 - ry1), 1.0)
+            if (ry1 <= yc <= ry2) or (overlap / min_h >= 0.38):
+                rows[r_idx].append(item)
+                n = len(rows[r_idx])
+                row_spans[r_idx] = (
+                    sum(it[0] for it in rows[r_idx]) / n,
+                    sum(it[1] for it in rows[r_idx]) / n,
+                )
+                placed = True
+                break
+        if not placed:
+            rows.append([item])
+            row_spans.append((y1, y2))
+
+    rows.sort(key=lambda grp: sum(it[2] for it in grp) / len(grp))
+    parts: List[str] = []
+    for grp in rows:
+        grp.sort(key=lambda it: it[3])
+        parts.extend(it[4] for it in grp)
+
     if is_cjk:
         return "".join(parts).strip()
     return " ".join(parts).strip()
+
+
+def _sort_easyocr_lines(results: List[Any], is_cjk: bool = False) -> str:
+    """Backwards-compatible line sorter for EasyOCR outputs."""
+    return _sort_ocr_lines(results, is_cjk=is_cjk, rapidocr_mode=False)
 
 
 def _box_dims(h_boxes: Sequence[Sequence[int]], f_boxes: Sequence[Any]) -> List[Tuple[float, float]]:
@@ -530,12 +682,90 @@ def _slice_vertical_boxes_for_probe(
     return sliced
 
 
+def _crop_quad_upright(img_bgr: np.ndarray, quad: Sequence[Sequence[float]]) -> np.ndarray:
+    """Perspective-crop a text quad without blindly rotating narrow single-letter boxes 90 deg."""
+    pts = np.array(quad, dtype=np.float32)
+    w = max(4, int(round(max(np.linalg.norm(pts[0] - pts[1]), np.linalg.norm(pts[2] - pts[3])))))
+    h = max(4, int(round(max(np.linalg.norm(pts[0] - pts[3]), np.linalg.norm(pts[1] - pts[2])))))
+    dst = np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float32)
+    matrix = cv2.getPerspectiveTransform(pts, dst)
+    return cv2.warpPerspective(
+        img_bgr,
+        matrix,
+        (w, h),
+        borderMode=cv2.BORDER_REPLICATE,
+        flags=cv2.INTER_CUBIC,
+    )
+
+
+def _slice_quad_vertical_crops(
+    img_bgr: np.ndarray,
+    quads: Sequence[Any],
+    det_scale: float = 1.0,
+    border: int = 0,
+    max_slices: int = 18,
+) -> Tuple[List[Any], List[np.ndarray]]:
+    """Slice tall vertical quads into upright square character crops (returning crop-space quads)."""
+    img_h, img_w = img_bgr.shape[:2]
+    inv_ds = 1.0 / max(det_scale, 1e-6)
+    out_quads: List[Any] = []
+    out_crops: List[np.ndarray] = []
+
+    def _to_crop_quad(q: Sequence[Sequence[float]]) -> List[List[float]]:
+        return [
+            [max(0.0, (float(pt[0]) - border) * inv_ds), max(0.0, (float(pt[1]) - border) * inv_ds)]
+            for pt in q
+        ]
+
+    for quad in quads:
+        if len(out_crops) >= max_slices:
+            break
+        xs = [float(pt[0]) for pt in quad]
+        ys = [float(pt[1]) for pt in quad]
+        x1 = max(0, min(img_w - 1, int(round(min(xs)))))
+        x2 = max(x1 + 1, min(img_w, int(round(max(xs)))))
+        y1 = max(0, min(img_h - 1, int(round(min(ys)))))
+        y2 = max(y1 + 1, min(img_h, int(round(max(ys)))))
+        bw, bh = x2 - x1, y2 - y1
+        if bh > bw * 1.45:
+            step = max(16, int(round(bw * 1.15)))
+            y = y1
+            while y < y2 and len(out_crops) < max_slices:
+                cy2 = min(img_h, min(y2, y + step))
+                cy1 = max(0, cy2 - step)
+                if (cy2 - cy1) >= 10 and bw >= 4:
+                    out_quads.append(_to_crop_quad([[x1, cy1], [x2, cy1], [x2, cy2], [x1, cy2]]))
+                    out_crops.append(img_bgr[cy1:cy2, x1:x2])
+                if cy2 >= y2:
+                    break
+                y += max(10, int(round(step * 0.85)))
+        else:
+            out_quads.append(_to_crop_quad(quad))
+            out_crops.append(_crop_quad_upright(img_bgr, quad))
+    return out_quads, out_crops
+
+
+@dataclass
+class _RapidDetBundle:
+    img_bgr: np.ndarray  # preprocessed, upscaled + border-padded BGR image used for line cropping
+    det_scale: float
+    border: int
+    quads_crop: List[List[List[float]]]  # 4-point quads mapped back to meta.crop coordinates
+    quads_pad: List[np.ndarray]  # matching 4-point quads in img_bgr coordinates
+
+
 @dataclass
 class _ProbeBubble:
     bubble_idx: int
     bubble: BubbleResult
     meta: _CropMeta
     is_dark: bool
+    # RapidOCR probe fields
+    rapid_bundle: Optional[_RapidDetBundle] = None
+    rapid_line_crops: List[np.ndarray] = field(default_factory=list)
+    rapid_vert_quads: List[Any] = field(default_factory=list)
+    rapid_vert_crops: List[np.ndarray] = field(default_factory=list)
+    # EasyOCR fallback probe fields
     img_grey: Optional[np.ndarray] = None
     h_boxes: List[List[int]] = field(default_factory=list)
     f_boxes: List[Any] = field(default_factory=list)
@@ -552,27 +782,8 @@ class _CandidateEval:
     counts: Dict[str, int]
     per_bubble_text: Dict[int, str]
     per_bubble_conf: Dict[int, Optional[float]] = field(default_factory=dict)
+    per_bubble_quads: Dict[int, List[Any]] = field(default_factory=dict)
     pure_english_signal: bool = False
-
-
-def _compute_easyocr_confidence(results: List[Any]) -> Optional[float]:
-    """Return area-weighted mean confidence (0..1) across accepted EasyOCR lines."""
-    conf_area_sum = 0.0
-    area_sum = 0.0
-    for entry in results:
-        if len(entry) < 3:
-            continue
-        quad, seg_text, conf = entry[0], str(entry[1]).strip(), float(entry[2])
-        if not _is_accepted_easyocr_line(seg_text, conf):
-            continue
-        if not any(ch.isalnum() for ch in seg_text):
-            continue
-        area = _quad_area(quad)
-        conf_area_sum += conf * area
-        area_sum += area
-    if area_sum <= 0.0:
-        return None
-    return round(max(0.0, min(1.0, conf_area_sum / area_sum)), 4)
 
 
 def _quad_area(quad: Any) -> float:
@@ -584,24 +795,65 @@ def _quad_area(quad: Any) -> float:
         return 100.0
 
 
+def _compute_ocr_confidence(results: List[Any], rapidocr_mode: bool = False) -> Optional[float]:
+    """Return area-weighted mean confidence (0..1) across accepted OCR lines."""
+    accept_fn = _is_accepted_rapidocr_line if rapidocr_mode else _is_accepted_easyocr_line
+    conf_area_sum = 0.0
+    area_sum = 0.0
+    for entry in results:
+        if len(entry) < 3:
+            continue
+        quad, seg_text, conf = entry[0], str(entry[1]).strip(), float(entry[2])
+        if not accept_fn(seg_text, conf):
+            continue
+        if not any(ch.isalnum() for ch in seg_text):
+            continue
+        area = _quad_area(quad)
+        conf_area_sum += conf * area
+        area_sum += area
+    if area_sum <= 0.0:
+        return None
+    return round(max(0.0, min(1.0, conf_area_sum / area_sum)), 4)
+
+
+def _compute_easyocr_confidence(results: List[Any]) -> Optional[float]:
+    return _compute_ocr_confidence(results, rapidocr_mode=False)
+
+
+def _accepted_quads_from_results(results: List[Any], rapidocr_mode: bool = True) -> List[Any]:
+    accept_fn = _is_accepted_rapidocr_line if rapidocr_mode else _is_accepted_easyocr_line
+    kept: List[Any] = []
+    for entry in results:
+        if len(entry) < 3:
+            continue
+        quad, seg_text, conf = entry[0], str(entry[1]).strip(), float(entry[2])
+        if accept_fn(seg_text, conf):
+            kept.append(quad)
+    return kept
+
+
 def _score_candidate(
     lang: str,
     per_bubble_raw: Dict[int, List[Any]],
     total_detected_area: float = 0.0,
+    rapidocr_mode: bool = False,
 ) -> _CandidateEval:
     """Compute a script-consistent, box-coverage-weighted score strictly among {ko, ja, zh, en}."""
+    accept_fn = _is_accepted_rapidocr_line if rapidocr_mode else _is_accepted_easyocr_line
     is_cjk = lang in {"ja", "zh"}
     per_bubble_text: Dict[int, str] = {}
     per_bubble_conf: Dict[int, Optional[float]] = {}
+    per_bubble_quads: Dict[int, List[Any]] = {}
     valid_conf_area_sum = 0.0
     valid_area_sum = 0.0
     observed_area_sum = 0.0
     all_texts: List[str] = []
 
     for b_idx, results in per_bubble_raw.items():
-        text = _sort_easyocr_lines(results, is_cjk=is_cjk)
+        text = _sort_ocr_lines(results, is_cjk=is_cjk, rapidocr_mode=rapidocr_mode)
         per_bubble_text[b_idx] = text
-        per_bubble_conf[b_idx] = _compute_easyocr_confidence(results)
+        per_bubble_conf[b_idx] = _compute_ocr_confidence(results, rapidocr_mode=rapidocr_mode)
+        per_bubble_quads[b_idx] = _accepted_quads_from_results(results, rapidocr_mode=rapidocr_mode)
         if text:
             all_texts.append(text)
         for entry in results:
@@ -610,7 +862,7 @@ def _score_candidate(
             quad, seg_text, conf = entry[0], str(entry[1]).strip(), float(entry[2])
             area = _quad_area(quad)
             observed_area_sum += area
-            if not _is_accepted_easyocr_line(seg_text, conf):
+            if not accept_fn(seg_text, conf):
                 continue
             if not any(ch.isalnum() for ch in seg_text):
                 continue
@@ -632,6 +884,7 @@ def _score_candidate(
             counts=counts,
             per_bubble_text=per_bubble_text,
             per_bubble_conf=per_bubble_conf,
+            per_bubble_quads=per_bubble_quads,
         )
 
     pure_english_signal = (
@@ -639,7 +892,7 @@ def _score_candidate(
         and counts["kana"] == 0
         and counts["cjk"] == 0
         and counts["english"] >= 3
-        and weighted_conf >= 0.55
+        and weighted_conf >= 0.45
     )
 
     score = 0.0
@@ -686,20 +939,31 @@ def _score_candidate(
         counts=counts,
         per_bubble_text=per_bubble_text,
         per_bubble_conf=per_bubble_conf,
+        per_bubble_quads=per_bubble_quads,
         pure_english_signal=pure_english_signal,
     )
 
 
 class OCRService:
-    """Lazy-initialized OCR engine supporting Japanese, Korean, Chinese, English, and Auto (KO/JA/ZH/EN)."""
+    """Lazy-initialized OCR engine: RapidOCR PP-OCRv5 (EN/KO/ZH) + manga-ocr (JA) + EasyOCR fallback."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._rapid_det_lock = threading.Lock()
         self._manga_ocr: Any = None
+
+        # Primary engine: RapidOCR ONNX Runtime (PP-OCRv5/v4)
+        self._rapidocr_available: Optional[bool] = None
+        self._rapid_detector: Any = None
+        self._rapid_recognizers: Dict[str, Any] = {}
+        self._rapid_fail_until: Dict[str, float] = {}
+        self._ort_use_cuda: Optional[bool] = None
+
+        # Automatic fallback engine: EasyOCR
         self._easyocr_detector: Any = None
         self._easyocr_recognizers: Dict[str, Any] = {}
         self._recognizer_fail_until: Dict[str, float] = {}
-        self._use_gpu: bool | None = None
+        self._use_gpu: Optional[bool] = None
 
     def _detect_gpu(self) -> bool:
         if self._use_gpu is None:
@@ -711,6 +975,16 @@ class OCRService:
                 self._use_gpu = False
         return self._use_gpu
 
+    def _detect_ort_cuda(self) -> bool:
+        if self._ort_use_cuda is None:
+            try:
+                import onnxruntime as ort
+
+                self._ort_use_cuda = "CUDAExecutionProvider" in ort.get_available_providers()
+            except Exception:
+                self._ort_use_cuda = False
+        return self._ort_use_cuda
+
     def _get_manga_ocr(self) -> Any:
         with self._lock:
             if self._manga_ocr is None:
@@ -719,8 +993,385 @@ class OCRService:
                 self._manga_ocr = MangaOcr()
             return self._manga_ocr
 
+    # ------------------------------------------------------------------
+    # RapidOCR (PP-OCRv5 / PP-OCRv4 ONNX Runtime) — Primary EN/KO/ZH Engine
+    # ------------------------------------------------------------------
+    def _get_rapidocr_detector(self) -> Optional[Any]:
+        """Load ONE shared RapidOCR PP-OCRv5 DBNet detector reused across all non-JA languages."""
+        if self._rapidocr_available is False:
+            return None
+        with self._lock:
+            if self._rapid_detector is not None:
+                return self._rapid_detector
+            try:
+                from rapidocr import ModelType, OCRVersion, RapidOCR
+
+                engine = RapidOCR(
+                    params={
+                        "Global.log_level": "warning",
+                        "Global.use_det": True,
+                        "Global.use_cls": False,
+                        "Global.use_rec": False,
+                        "Global.use_vertical_padding": False,
+                        "Global.min_side_len": 30,
+                        "EngineConfig.onnxruntime.use_cuda": self._detect_ort_cuda(),
+                        "Det.ocr_version": OCRVersion.PPOCRV5,
+                        "Det.model_type": ModelType.MOBILE,
+                        "Det.limit_type": "max",
+                        "Det.limit_side_len": 736,
+                        "Det.box_thresh": 0.50,
+                        "Det.unclip_ratio": 1.65,
+                    }
+                )
+                engine._load_det_model()
+                self._rapid_detector = engine
+                self._rapidocr_available = True
+                return engine
+            except Exception as exc:
+                LOGGER.warning("RapidOCR detector unavailable (falling back to EasyOCR): %s", exc)
+                self._rapidocr_available = False
+                return None
+
+    def _get_rapidocr_recognizer(self, lang: str) -> Optional[Any]:
+        """Load a dedicated RapidOCR PP-OCRv5/v4 recognizer for 'en', 'ko', 'zh', or 'ja' (probe)."""
+        if self._rapidocr_available is False:
+            return None
+
+        now = time.monotonic()
+        with self._lock:
+            engine = self._rapid_recognizers.get(lang)
+            if engine is not None:
+                return engine
+            if now < self._rapid_fail_until.get(lang, 0.0):
+                return None
+
+            try:
+                from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+
+                rec_specs = {
+                    "en": (OCRVersion.PPOCRV5, LangRec.EN, ModelType.MOBILE),
+                    "ko": (OCRVersion.PPOCRV5, LangRec.KOREAN, ModelType.MOBILE),
+                    "zh": (OCRVersion.PPOCRV5, LangRec.CH, ModelType.MOBILE),
+                    "ja": (OCRVersion.PPOCRV4, LangRec.JAPAN, ModelType.MOBILE),
+                }
+                spec = rec_specs.get(lang)
+                if spec is None:
+                    return None
+                ocr_ver, lang_enum, model_type = spec
+
+                engine = RapidOCR(
+                    params={
+                        "Global.log_level": "warning",
+                        "Global.use_det": False,
+                        "Global.use_cls": False,
+                        "Global.use_rec": True,
+                        "EngineConfig.onnxruntime.use_cuda": self._detect_ort_cuda(),
+                        "Rec.ocr_version": ocr_ver,
+                        "Rec.lang_type": lang_enum,
+                        "Rec.model_type": model_type,
+                    }
+                )
+                engine._load_rec_model()
+                self._rapid_recognizers[lang] = engine
+                return engine
+            except Exception as exc:
+                LOGGER.warning("RapidOCR recognizer '%s' unavailable: %s", lang, exc)
+                self._rapid_fail_until[lang] = time.monotonic() + 30.0
+                return None
+
+    def _prepare_rapidocr_canvas(self, proc_rgb: Image.Image) -> Tuple[np.ndarray, float, int]:
+        """Adaptively upscale small/medium comic bubbles and add clean background border padding."""
+        w, h = proc_rgb.size
+        det_scale = 1.0
+        min_dim = min(w, h)
+        max_dim = max(w, h)
+        if min_dim > 0 and min_dim < 160 and max_dim < 600:
+            det_scale = min(2.0, 220.0 / float(min_dim), 680.0 / float(max(max_dim, 1)))
+            if det_scale > 1.05:
+                proc_rgb = proc_rgb.resize(
+                    (max(1, int(round(w * det_scale))), max(1, int(round(h * det_scale)))),
+                    Image.Resampling.BICUBIC,
+                )
+            else:
+                det_scale = 1.0
+
+        arr_bgr = np.array(proc_rgb)[:, :, ::-1]
+        border = 16
+        edge_px = np.concatenate(
+            [arr_bgr[0, :], arr_bgr[-1, :], arr_bgr[:, 0], arr_bgr[:, -1]],
+            axis=0,
+        )
+        fill_val = [int(v) for v in np.median(edge_px, axis=0)]
+        padded = cv2.copyMakeBorder(
+            arr_bgr,
+            border,
+            border,
+            border,
+            border,
+            cv2.BORDER_CONSTANT,
+            value=fill_val,
+        )
+        return padded, det_scale, border
+
+    def _run_rapidocr_det_on_image(
+        self,
+        proc_rgb: Image.Image,
+        box_thresh: float = 0.50,
+    ) -> Optional[_RapidDetBundle]:
+        """Run shared RapidOCR DBNet detection on a single preprocessed crop."""
+        detector = self._get_rapidocr_detector()
+        if detector is None:
+            return None
+
+        from rapidocr.utils.process_img import map_boxes_to_original
+
+        padded_bgr, det_scale, border = self._prepare_rapidocr_canvas(proc_rgb)
+        ori_h, ori_w = padded_bgr.shape[:2]
+        cw, ch = proc_rgb.size
+
+        with self._rapid_det_lock:
+            det_model = detector._load_det_model()
+            prev_thresh = det_model.postprocess_op.box_thresh
+            try:
+                det_model.postprocess_op.box_thresh = float(box_thresh)
+                img_pre, op_rec = detector.preprocess_img(padded_bgr)
+                det_res = det_model(img_pre)
+            except Exception as exc:
+                LOGGER.debug("RapidOCR detect failed: %s", exc)
+                return None
+            finally:
+                det_model.postprocess_op.box_thresh = prev_thresh
+
+        if det_res.boxes is None or len(det_res.boxes) == 0:
+            return None
+
+        mapped = map_boxes_to_original(copy.deepcopy(det_res.boxes), op_rec, ori_h, ori_w)
+        inv_ds = 1.0 / max(det_scale, 1e-6)
+
+        quads_crop: List[List[List[float]]] = []
+        quads_pad: List[np.ndarray] = []
+        for quad in mapped:
+            q_crop: List[List[float]] = []
+            for pt in quad:
+                lx = max(0.0, min(float(cw), (float(pt[0]) - border) * inv_ds))
+                ly = max(0.0, min(float(ch), (float(pt[1]) - border) * inv_ds))
+                q_crop.append([lx, ly])
+            xs = [p[0] for p in q_crop]
+            ys = [p[1] for p in q_crop]
+            if (max(xs) - min(xs)) < 3.0 or (max(ys) - min(ys)) < 3.0:
+                continue
+            quads_crop.append(q_crop)
+            quads_pad.append(quad)
+
+        if not quads_crop:
+            return None
+
+        return _RapidDetBundle(
+            img_bgr=padded_bgr,
+            det_scale=det_scale,
+            border=border,
+            quads_crop=quads_crop,
+            quads_pad=quads_pad,
+        )
+
+    def _filter_rapid_bundle_siblings(
+        self,
+        bundle: Optional[_RapidDetBundle],
+        meta: _CropMeta,
+        own_bbox: Optional[Sequence[int]],
+        sibling_bboxes: Optional[Sequence[Sequence[int]]],
+        img_w: int,
+        img_h: int,
+    ) -> Optional[_RapidDetBundle]:
+        """Drop DBNet quads that leaked from overlapping sibling bubbles."""
+        if bundle is None or not own_bbox or not sibling_bboxes:
+            return bundle
+
+        pad = 14
+        ox1, oy1, ox2, oy2 = int(own_bbox[0]), int(own_bbox[1]), int(own_bbox[2]), int(own_bbox[3])
+        nearby = [
+            sb
+            for sb in sibling_bboxes
+            if (
+                min(ox2, int(sb[2])) + pad > max(ox1, int(sb[0]))
+                and min(oy2, int(sb[3])) + pad > max(oy1, int(sb[1]))
+            )
+        ]
+        if not nearby:
+            return bundle
+
+        inv_s = 1.0 / max(meta.scale, 1e-6)
+        cw, ch = meta.crop.size
+        edge_tol = 4.0
+
+        kept_crop: List[List[List[float]]] = []
+        kept_pad: List[np.ndarray] = []
+        for q_crop, q_pad in zip(bundle.quads_crop, bundle.quads_pad):
+            xs = [float(pt[0]) for pt in q_crop]
+            ys = [float(pt[1]) for pt in q_crop]
+            lx1, lx2 = min(xs), max(xs)
+            ly1, ly2 = min(ys), max(ys)
+            px1 = max(0, min(img_w - 1, int(round(meta.origin_x + lx1 * inv_s))))
+            py1 = max(0, min(img_h - 1, int(round(meta.origin_y + ly1 * inv_s))))
+            px2 = max(px1 + 1, min(img_w, int(round(meta.origin_x + lx2 * inv_s))))
+            py2 = max(py1 + 1, min(img_h, int(round(meta.origin_y + ly2 * inv_s))))
+            clipped = (lx1 <= edge_tol) or (ly1 <= edge_tol) or (lx2 >= cw - edge_tol) or (ly2 >= ch - edge_tol)
+            if not _belongs_to_sibling_bubble((px1, py1, px2, py2), own_bbox, nearby, crop_edge_clipped=clipped):
+                kept_crop.append(q_crop)
+                kept_pad.append(q_pad)
+
+        if not kept_crop:
+            return None
+        return _RapidDetBundle(
+            img_bgr=bundle.img_bgr,
+            det_scale=bundle.det_scale,
+            border=bundle.border,
+            quads_crop=kept_crop,
+            quads_pad=kept_pad,
+        )
+
+    def _recognize_rapid_crops(
+        self,
+        lang: str,
+        quads_ref: Sequence[Any],
+        line_crops: Sequence[np.ndarray],
+    ) -> List[Tuple[Any, str, float]]:
+        """Run dedicated RapidOCR PP-OCRv5/v4 recognizer on pre-cropped line images."""
+        if not line_crops or not quads_ref:
+            return []
+        recog = self._get_rapidocr_recognizer(lang)
+        if recog is None:
+            return []
+        try:
+            rec_res = recog.recognize_txt(list(line_crops))
+            if rec_res.txts is None or rec_res.scores is None:
+                return []
+            out: List[Tuple[Any, str, float]] = []
+            for quad, txt, score in zip(quads_ref, rec_res.txts, rec_res.scores):
+                out.append((quad, str(txt or "").strip(), float(score)))
+            return out
+        except Exception as exc:
+            LOGGER.warning("RapidOCR recognize failed for '%s': %s", lang, exc)
+            return []
+
+    def _detect_rapidocr_primary(
+        self,
+        crop: Image.Image,
+        is_dark: bool,
+        box_thresh: float = 0.50,
+    ) -> Optional[_RapidDetBundle]:
+        """Prepare primary polarity image (light / dark-inverted / colored white-text) and run DBNet."""
+        if _is_colored_white_text_crop(crop):
+            primary_img = _extract_white_text_image(crop)
+        elif is_dark:
+            primary_img = ImageOps.autocontrast(ImageOps.invert(crop), cutoff=1)
+        else:
+            primary_img = crop
+
+        bundle = self._run_rapidocr_det_on_image(primary_img, box_thresh=box_thresh)
+        if bundle is not None:
+            return bundle
+
+        # Retry lower box_thresh on primary image before switching polarity
+        if box_thresh > 0.34:
+            bundle = self._run_rapidocr_det_on_image(primary_img, box_thresh=0.32)
+            if bundle is not None:
+                return bundle
+
+        # Try opposite polarity / white-text extraction
+        alt_candidates = (
+            [ImageOps.autocontrast(crop, cutoff=1), _extract_white_text_image(crop)]
+            if is_dark
+            else [ImageOps.autocontrast(ImageOps.invert(crop), cutoff=1), _extract_white_text_image(crop)]
+        )
+        for alt_img in alt_candidates:
+            bundle = self._run_rapidocr_det_on_image(alt_img, box_thresh=0.36)
+            if bundle is not None:
+                return bundle
+        return None
+
+    def _run_rapidocr_crop_with_boxes(
+        self,
+        meta: _CropMeta,
+        lang: str,
+        img_w: int,
+        img_h: int,
+        own_bbox: Optional[Sequence[int]] = None,
+        sibling_bboxes: Optional[Sequence[Sequence[int]]] = None,
+    ) -> Tuple[str, List[List[int]], Optional[float]]:
+        """Run shared RapidOCR PP-OCRv5 DBNet + dedicated recognizer on a single bubble crop."""
+        crop = meta.crop
+        is_dark = _is_dark_crop(crop)
+        is_cjk = lang in {"ja", "zh"}
+
+        def _eval_bundle(b: Optional[_RapidDetBundle]) -> Tuple[str, List[Any], Optional[float]]:
+            fb = self._filter_rapid_bundle_siblings(b, meta, own_bbox, sibling_bboxes, img_w, img_h)
+            if fb is None:
+                return "", [], None
+            line_crops = [_crop_quad_upright(fb.img_bgr, q) for q in fb.quads_pad]
+            results = self._recognize_rapid_crops(lang, fb.quads_crop, line_crops)
+            text = _sort_ocr_lines(results, is_cjk=is_cjk, rapidocr_mode=True)
+            conf = _compute_ocr_confidence(results, rapidocr_mode=True)
+            accepted_quads = _accepted_quads_from_results(results, rapidocr_mode=True)
+            return text, accepted_quads, conf
+
+        bundle = self._detect_rapidocr_primary(crop, is_dark=is_dark, box_thresh=0.50)
+        raw_text, used_quads, ocr_conf = _eval_bundle(bundle)
+
+        # Fallback retry on autocontrast / opposite polarity / white-text extraction if empty
+        if not is_meaningful_text(raw_text):
+            fallbacks = [
+                ImageOps.autocontrast(crop, cutoff=1),
+                ImageOps.autocontrast(ImageOps.invert(crop), cutoff=1),
+                _extract_white_text_image(crop),
+            ]
+            for alt_img in fallbacks:
+                alt_bundle = self._run_rapidocr_det_on_image(alt_img, box_thresh=0.32)
+                alt_text, alt_quads, alt_conf = _eval_bundle(alt_bundle)
+                if is_meaningful_text(alt_text):
+                    raw_text, used_quads, ocr_conf = alt_text, alt_quads, alt_conf
+                    break
+
+        # Final rec-only rescue for compact single-line horizontal bubbles missed by DBNet
+        if not is_meaningful_text(raw_text):
+            inner = crop
+            if meta.bbox_in_crop is not None:
+                bx1, by1, bx2, by2 = meta.bbox_in_crop
+                inner = crop.crop((bx1, by1, bx2, by2))
+            iw, ih = inner.size
+            if iw >= 16 and ih >= 14 and ih <= 140 and iw >= ih * 0.85:
+                proc_single = (
+                    _extract_white_text_image(inner)
+                    if _is_colored_white_text_crop(inner)
+                    else (ImageOps.autocontrast(ImageOps.invert(inner), cutoff=1) if is_dark else inner)
+                )
+                rec_out = self._recognize_rapid_crops(
+                    lang,
+                    [[[0, 0], [iw, 0], [iw, ih], [0, ih]]],
+                    [np.array(proc_single)[:, :, ::-1]],
+                )
+                if (
+                    rec_out
+                    and rec_out[0][2] >= 0.65
+                    and _is_accepted_rapidocr_line(rec_out[0][1], rec_out[0][2])
+                    and is_meaningful_text(rec_out[0][1])
+                ):
+                    raw_text = rec_out[0][1]
+                    ocr_conf = round(rec_out[0][2], 4)
+                    if meta.bbox_in_crop is not None:
+                        bx1, by1, bx2, by2 = meta.bbox_in_crop
+                        used_quads = [[[bx1, by1], [bx2, by1], [bx2, by2], [bx1, by2]]]
+                    else:
+                        used_quads = [[[0, 0], [crop.width, 0], [crop.width, crop.height], [0, crop.height]]]
+
+        page_boxes = _boxes_to_page_coords([], used_quads, meta, img_w, img_h)
+        return raw_text, page_boxes, ocr_conf
+
+    # ------------------------------------------------------------------
+    # EasyOCR — Automatic Fallback Engine
+    # ------------------------------------------------------------------
     def _get_easyocr_detector(self) -> Any:
-        """Load ONE shared CRAFT text detector reused across Korean, English, Japanese, and Chinese."""
+        """Load ONE shared CRAFT text detector (fallback when RapidOCR is unavailable)."""
         with self._lock:
             if self._easyocr_detector is None:
                 import easyocr
@@ -735,7 +1386,7 @@ class OCRService:
             return self._easyocr_detector
 
     def _get_easyocr_recognizer(self, lang: str) -> Optional[Any]:
-        """Load a lightweight recognizer-only EasyOCR model (no duplicate CRAFT detector)."""
+        """Load a lightweight recognizer-only EasyOCR model (fallback when RapidOCR is unavailable)."""
         langs = _RECOGNIZER_LANGS.get(lang)
         if not langs:
             return None
@@ -770,13 +1421,12 @@ class OCRService:
         crop: Image.Image,
         is_dark: bool,
     ) -> Tuple[np.ndarray, List[List[int]], List[Any]]:
-        """Run shared CRAFT detection once on a crop (handles dark & glowing colored white-text bubbles)."""
+        """Run shared CRAFT detection once on a crop (EasyOCR fallback)."""
         from easyocr.utils import reformat_input
 
         detector = self._get_easyocr_detector()
 
         if _is_colored_white_text_crop(crop):
-            # Glowing blue/red/purple/green system windows with white text -> crisp black-on-white!
             primary_img = _extract_white_text_image(crop)
         elif is_dark:
             primary_img = ImageOps.autocontrast(ImageOps.invert(crop), cutoff=1)
@@ -850,7 +1500,7 @@ class OCRService:
         own_bbox: Optional[Sequence[int]] = None,
         sibling_bboxes: Optional[Sequence[Sequence[int]]] = None,
     ) -> Tuple[str, List[List[int]], Optional[float]]:
-        """Run shared CRAFT + EasyOCR recognizer on a single crop, returning (raw_text, page_ocr_boxes, ocr_conf)."""
+        """Run shared CRAFT + EasyOCR recognizer on a single crop (fallback path)."""
         crop = meta.crop
         is_dark = _is_dark_crop(crop)
         is_cjk = lang in {"ja", "zh"}
@@ -859,11 +1509,10 @@ class OCRService:
             h_boxes, f_boxes, meta, own_bbox, sibling_bboxes, img_w, img_h
         )
         results = self._recognize_boxes(lang, img_grey, h_boxes, f_boxes)
-        raw_text = _sort_easyocr_lines(results, is_cjk=is_cjk)
-        ocr_conf = _compute_easyocr_confidence(results)
+        raw_text = _sort_ocr_lines(results, is_cjk=is_cjk, rapidocr_mode=False)
+        ocr_conf = _compute_ocr_confidence(results, rapidocr_mode=False)
         used_h, used_f = h_boxes, f_boxes
 
-        # Fallback retry on opposite polarity / white-text extraction if OCR returned empty
         if not is_meaningful_text(raw_text):
             from easyocr.utils import reformat_input
 
@@ -880,15 +1529,81 @@ class OCRService:
                     ah, af, meta, own_bbox, sibling_bboxes, img_w, img_h
                 )
                 alt_results = self._recognize_boxes(lang, alt_grey, ah, af)
-                alt_text = _sort_easyocr_lines(alt_results, is_cjk=is_cjk)
+                alt_text = _sort_ocr_lines(alt_results, is_cjk=is_cjk, rapidocr_mode=False)
                 if is_meaningful_text(alt_text):
                     raw_text = alt_text
-                    ocr_conf = _compute_easyocr_confidence(alt_results)
+                    ocr_conf = _compute_ocr_confidence(alt_results, rapidocr_mode=False)
                     used_h, used_f = ah, af
                     break
 
         page_boxes = _boxes_to_page_coords(used_h, used_f, meta, img_w, img_h)
         return raw_text, page_boxes, ocr_conf
+
+    def _run_non_ja_crop_with_boxes(
+        self,
+        meta: _CropMeta,
+        lang: str,
+        img_w: int,
+        img_h: int,
+        own_bbox: Optional[Sequence[int]] = None,
+        sibling_bboxes: Optional[Sequence[Sequence[int]]] = None,
+    ) -> Tuple[str, List[List[int]], Optional[float], bool]:
+        """Run RapidOCR PP-OCRv5 if available, otherwise fall back cleanly to EasyOCR.
+
+        Returns:
+            (raw_text, page_boxes, ocr_conf, used_rapidocr)
+        """
+        recog_lang = lang if lang in {"ko", "zh", "en"} else "en"
+        if self._get_rapidocr_detector() is not None and self._get_rapidocr_recognizer(recog_lang) is not None:
+            raw_text, page_boxes, ocr_conf = self._run_rapidocr_crop_with_boxes(
+                meta,
+                recog_lang,
+                img_w,
+                img_h,
+                own_bbox=own_bbox,
+                sibling_bboxes=sibling_bboxes,
+            )
+            return raw_text, page_boxes, ocr_conf, True
+
+        if recog_lang == "en" and self._get_easyocr_recognizer("en") is None:
+            if self._get_easyocr_recognizer("ko") is not None:
+                recog_lang = "ko"
+        raw_text, page_boxes, ocr_conf = self._run_easyocr_crop_with_boxes(
+            meta,
+            recog_lang,
+            img_w,
+            img_h,
+            own_bbox=own_bbox,
+            sibling_bboxes=sibling_bboxes,
+        )
+        return raw_text, page_boxes, ocr_conf, False
+
+    def warmup(self, langs: Sequence[str] | Set[str]) -> None:
+        """Pre-load required OCR models before timed inference / benchmarks."""
+        lang_set = set(langs)
+        if not lang_set:
+            return
+        need_non_ja = any(lang in {"ko", "en", "zh", "detect", "auto"} for lang in lang_set)
+        use_rapid = need_non_ja and (self._get_rapidocr_detector() is not None)
+
+        if "ja" in lang_set or "detect" in lang_set or "auto" in lang_set:
+            try:
+                self._get_manga_ocr()
+            except Exception as exc:
+                LOGGER.warning("manga-ocr warmup skipped: %s", exc)
+
+        rec_langs = (
+            {"ko", "en", "ja", "zh"}
+            if ("detect" in lang_set or "auto" in lang_set)
+            else (lang_set & {"ko", "en", "zh"})
+        )
+        if use_rapid:
+            for lang in sorted(rec_langs):
+                self._get_rapidocr_recognizer(lang)
+        elif need_non_ja:
+            self._get_easyocr_detector()
+            for lang in sorted(rec_langs):
+                self._get_easyocr_recognizer(lang)
 
     def extract_text(self, crop: Image.Image, source_lang: str) -> Tuple[str, str]:
         """Run OCR on a single bubble crop for an explicit language ('ja', 'ko', 'zh', or 'en')."""
@@ -899,19 +1614,47 @@ class OCRService:
 
         if source_lang == "ja":
             raw_text = self._run_manga_ocr_crop(crop, is_dark=is_dark)
-            return raw_text, raw_text
-
-        recog_lang = source_lang if source_lang in {"ko", "zh", "en"} else "en"
-        if recog_lang == "en" and self._get_easyocr_recognizer("en") is None:
-            if self._get_easyocr_recognizer("ko") is not None:
-                recog_lang = "ko"
+            return raw_text, normalize_japanese_comic_text(raw_text)
 
         meta = _CropMeta(crop=crop, origin_x=0, origin_y=0, scale=1.0)
-        raw_text, _, _ = self._run_easyocr_crop_with_boxes(meta, lang=recog_lang, img_w=crop.width, img_h=crop.height)
+        raw_text, _, _, _ = self._run_non_ja_crop_with_boxes(
+            meta,
+            lang=source_lang,
+            img_w=crop.width,
+            img_h=crop.height,
+        )
         normalized = normalize_english_comic_text(raw_text) if source_lang == "en" else raw_text
         return raw_text, normalized
 
-    def _eval_lang_on_probes(
+    # ------------------------------------------------------------------
+    # Auto-Detect Page Language (KO / JA / ZH / EN)
+    # ------------------------------------------------------------------
+    def _eval_lang_on_probes_rapid(
+        self,
+        lang: str,
+        probes: List[_ProbeBubble],
+        use_vertical_slices: bool = False,
+    ) -> Optional[_CandidateEval]:
+        if self._get_rapidocr_recognizer(lang) is None:
+            return None
+        per_bubble_raw: Dict[int, List[Any]] = {}
+        total_area = 0.0
+        for p in probes:
+            if p.rapid_bundle is None:
+                per_bubble_raw[p.bubble_idx] = []
+                continue
+            if use_vertical_slices and p.vertical and p.rapid_vert_crops:
+                quads_ref = p.rapid_vert_quads
+                line_crops = p.rapid_vert_crops
+            else:
+                quads_ref = p.rapid_bundle.quads_crop
+                line_crops = p.rapid_line_crops
+            for bw, bh in _box_dims([], quads_ref):
+                total_area += bw * bh
+            per_bubble_raw[p.bubble_idx] = self._recognize_rapid_crops(lang, quads_ref, line_crops)
+        return _score_candidate(lang, per_bubble_raw, total_detected_area=total_area, rapidocr_mode=True)
+
+    def _eval_lang_on_probes_easy(
         self,
         lang: str,
         probes: List[_ProbeBubble],
@@ -930,7 +1673,7 @@ class OCRService:
             for bw, bh in _box_dims(boxes, f_boxes):
                 total_area += bw * bh
             per_bubble_raw[p.bubble_idx] = self._recognize_boxes(lang, p.img_grey, boxes, f_boxes)
-        return _score_candidate(lang, per_bubble_raw, total_detected_area=total_area)
+        return _score_candidate(lang, per_bubble_raw, total_detected_area=total_area, rapidocr_mode=False)
 
     def _detect_page_language_ko_ja_zh_en(
         self,
@@ -939,14 +1682,14 @@ class OCRService:
         img_w: int,
         img_h: int,
         extra_sibling_bboxes: Optional[Sequence[Sequence[int]]] = None,
-    ) -> Tuple[str, str, Dict[int, str], Dict[int, List[List[int]]], Dict[int, Optional[float]]]:
+    ) -> Tuple[str, str, Dict[int, str], Dict[int, List[List[int]]], Dict[int, Optional[float]], bool]:
         """Auto-detect whether the page is Korean ('ko'), Japanese ('ja'), Chinese ('zh'), or English ('en').
 
         Returns:
-            (detected_lang, ocr_engine_key, cached_raw_texts, cached_page_boxes, cached_ocr_confs)
+            (detected_lang, ocr_engine_key, cached_raw_texts, cached_page_boxes, cached_ocr_confs, used_rapidocr)
         """
         if not crop_metas:
-            return "en", "en", {}, {}, {}
+            return "en", "en", {}, {}, {}, True
 
         ranked_indices = sorted(
             crop_metas.keys(),
@@ -958,6 +1701,7 @@ class OCRService:
             reverse=True,
         )[:3]
 
+        use_rapid = self._get_rapidocr_detector() is not None
         probes: List[_ProbeBubble] = []
         cached_boxes: Dict[int, List[List[int]]] = {}
         extra_list = list(extra_sibling_bboxes or [])
@@ -965,71 +1709,155 @@ class OCRService:
         for idx in ranked_indices:
             meta = crop_metas[idx]
             is_dark = _is_dark_crop(meta.crop)
-            img_grey, h_boxes, f_boxes = self._detect_text_boxes(meta.crop, is_dark=is_dark)
             siblings = [b.bbox for j, b in enumerate(bubbles) if j != idx] + extra_list
-            h_boxes, f_boxes = _filter_sibling_craft_boxes(
-                h_boxes, f_boxes, meta, bubbles[idx].bbox, siblings, img_w, img_h
-            )
-            vertical = _is_vertical_bubble_layout(meta.crop.size, h_boxes, f_boxes)
-            probe_h = _slice_vertical_boxes_for_probe(h_boxes, img_grey.shape[0]) if vertical else h_boxes
-            cached_boxes[idx] = _boxes_to_page_coords(h_boxes, f_boxes, meta, img_w, img_h)
-            probes.append(
-                _ProbeBubble(
-                    bubble_idx=idx,
-                    bubble=bubbles[idx],
-                    meta=meta,
-                    is_dark=is_dark,
-                    img_grey=img_grey,
-                    h_boxes=h_boxes,
-                    f_boxes=f_boxes,
-                    vertical=vertical,
-                    probe_h_boxes=probe_h,
+
+            if use_rapid:
+                bundle = self._detect_rapidocr_primary(meta.crop, is_dark=is_dark, box_thresh=0.48)
+                bundle = self._filter_rapid_bundle_siblings(
+                    bundle, meta, bubbles[idx].bbox, siblings, img_w, img_h
                 )
-            )
+                quads_crop = bundle.quads_crop if bundle is not None else []
+                vertical = _is_vertical_bubble_layout(meta.crop.size, [], quads_crop)
+                line_crops = (
+                    [_crop_quad_upright(bundle.img_bgr, q) for q in bundle.quads_pad]
+                    if bundle is not None
+                    else []
+                )
+                vert_quads: List[Any] = []
+                vert_crops: List[np.ndarray] = []
+                if vertical and bundle is not None:
+                    vert_quads, vert_crops = _slice_quad_vertical_crops(
+                        bundle.img_bgr,
+                        bundle.quads_pad,
+                        det_scale=bundle.det_scale,
+                        border=bundle.border,
+                    )
+                cached_boxes[idx] = _boxes_to_page_coords([], quads_crop, meta, img_w, img_h)
+                probes.append(
+                    _ProbeBubble(
+                        bubble_idx=idx,
+                        bubble=bubbles[idx],
+                        meta=meta,
+                        is_dark=is_dark,
+                        rapid_bundle=bundle,
+                        rapid_line_crops=line_crops,
+                        rapid_vert_quads=vert_quads,
+                        rapid_vert_crops=vert_crops,
+                        vertical=vertical,
+                    )
+                )
+            else:
+                img_grey, h_boxes, f_boxes = self._detect_text_boxes(meta.crop, is_dark=is_dark)
+                h_boxes, f_boxes = _filter_sibling_craft_boxes(
+                    h_boxes, f_boxes, meta, bubbles[idx].bbox, siblings, img_w, img_h
+                )
+                vertical = _is_vertical_bubble_layout(meta.crop.size, h_boxes, f_boxes)
+                probe_h = _slice_vertical_boxes_for_probe(h_boxes, img_grey.shape[0]) if vertical else h_boxes
+                cached_boxes[idx] = _boxes_to_page_coords(h_boxes, f_boxes, meta, img_w, img_h)
+                probes.append(
+                    _ProbeBubble(
+                        bubble_idx=idx,
+                        bubble=bubbles[idx],
+                        meta=meta,
+                        is_dark=is_dark,
+                        img_grey=img_grey,
+                        h_boxes=h_boxes,
+                        f_boxes=f_boxes,
+                        vertical=vertical,
+                        probe_h_boxes=probe_h,
+                    )
+                )
+
+        def _eval_lang(lang: str, use_vert: bool = False) -> Optional[_CandidateEval]:
+            if use_rapid:
+                return self._eval_lang_on_probes_rapid(lang, probes, use_vertical_slices=use_vert)
+            return self._eval_lang_on_probes_easy(lang, probes, use_vertical_slices=use_vert)
+
+        def _accepted_page_boxes_for_eval(ev: _CandidateEval) -> Dict[int, List[List[int]]]:
+            if not use_rapid:
+                return cached_boxes
+            out: Dict[int, List[List[int]]] = {}
+            for p in probes:
+                q_list = ev.per_bubble_quads.get(p.bubble_idx)
+                if q_list:
+                    out[p.bubble_idx] = _boxes_to_page_coords([], q_list, p.meta, img_w, img_h)
+                else:
+                    out[p.bubble_idx] = cached_boxes.get(p.bubble_idx, [])
+            return out
 
         vertical_votes = sum(1 for p in probes if p.vertical)
         is_vertical_page = vertical_votes > (len(probes) / 2.0)
-        any_boxes = any(p.h_boxes or p.f_boxes for p in probes)
+        any_boxes = any(
+            (p.rapid_bundle is not None and bool(p.rapid_bundle.quads_crop))
+            if use_rapid
+            else bool(p.h_boxes or p.f_boxes)
+            for p in probes
+        )
 
         evals: Dict[str, _CandidateEval] = {}
 
         if is_vertical_page:
-            ja_eval = self._eval_lang_on_probes("ja", probes, use_vertical_slices=True)
+            ja_eval = _eval_lang("ja", use_vert=True)
             if ja_eval is not None:
                 evals["ja"] = ja_eval
                 if ja_eval.counts["kana"] >= 2 and ja_eval.weighted_conf >= 0.30:
-                    return "ja", "ja", {}, cached_boxes, {}
+                    return "ja", "ja", {}, cached_boxes, {}, use_rapid
 
             for lang, sliced in (("zh", True), ("ko", False), ("en", False)):
-                ev = self._eval_lang_on_probes(lang, probes, use_vertical_slices=sliced)
+                ev = _eval_lang(lang, use_vert=sliced)
                 if ev is not None:
                     evals[lang] = ev
         else:
-            ko_eval = self._eval_lang_on_probes("ko", probes, use_vertical_slices=False)
+            ko_eval = _eval_lang("ko", use_vert=False)
             if ko_eval is not None:
                 evals["ko"] = ko_eval
                 ko_alpha = max(
-                    ko_eval.counts["hangul"] + ko_eval.counts["english"] + ko_eval.counts["kana"] + ko_eval.counts["cjk"],
+                    ko_eval.counts["hangul"]
+                    + ko_eval.counts["english"]
+                    + ko_eval.counts["kana"]
+                    + ko_eval.counts["cjk"],
                     1,
                 )
                 if (
                     ko_eval.counts["hangul"] >= 3
                     or (ko_eval.counts["hangul"] >= 2 and ko_eval.counts["hangul"] / ko_alpha >= 0.40)
                 ) and ko_eval.weighted_conf >= 0.55:
-                    return "ko", "ko", ko_eval.per_bubble_text, cached_boxes, ko_eval.per_bubble_conf
+                    return (
+                        "ko",
+                        "ko",
+                        ko_eval.per_bubble_text,
+                        _accepted_page_boxes_for_eval(ko_eval),
+                        ko_eval.per_bubble_conf,
+                        use_rapid,
+                    )
 
-                if ko_eval.pure_english_signal:
-                    en_eval = self._eval_lang_on_probes("en", probes, use_vertical_slices=False)
-                    if en_eval is not None and en_eval.score >= 0.45:
-                        return "en", "en", en_eval.per_bubble_text, cached_boxes, en_eval.per_bubble_conf
-                    if en_eval is None:
-                        return "en", "ko", ko_eval.per_bubble_text, cached_boxes, ko_eval.per_bubble_conf
-                    evals["en"] = en_eval
+                if ko_eval.pure_english_signal or (use_rapid and ko_eval.counts["hangul"] == 0):
+                    en_eval = _eval_lang("en", use_vert=False)
+                    if en_eval is not None:
+                        evals["en"] = en_eval
+                        if en_eval.score >= 0.55 and en_eval.counts["english"] >= 4:
+                            return (
+                                "en",
+                                "en",
+                                en_eval.per_bubble_text,
+                                _accepted_page_boxes_for_eval(en_eval),
+                                en_eval.per_bubble_conf,
+                                use_rapid,
+                            )
+                    elif ko_eval.pure_english_signal:
+                        return (
+                            "en",
+                            "ko",
+                            ko_eval.per_bubble_text,
+                            _accepted_page_boxes_for_eval(ko_eval),
+                            ko_eval.per_bubble_conf,
+                            use_rapid,
+                        )
 
             for lang in ("en", "zh", "ja"):
                 if lang in evals:
                     continue
-                ev = self._eval_lang_on_probes(lang, probes, use_vertical_slices=False)
+                ev = _eval_lang(lang, use_vert=False)
                 if ev is not None:
                     evals[lang] = ev
 
@@ -1037,9 +1865,8 @@ class OCRService:
         ko_ev = evals.get("ko")
         has_real_hangul = bool(ko_ev and ko_ev.counts["hangul"] >= 2 and ko_ev.score >= 0.18)
 
-        # Strict guard on manga-ocr fallback: ONLY trigger for vertical manga, zero CRAFT boxes,
-        # or completely failed EasyOCR (< 0.18) when no real Korean Hangul was recognized!
-        # Prevents manga-ocr from hallucinating Japanese on glowing Korean Manhwa system windows!
+        # Strict guard on manga-ocr fallback: ONLY trigger for vertical manga, zero detected boxes,
+        # or completely failed horizontal OCR (< 0.18) when no real Korean Hangul was recognized.
         allow_manga_fallback = (
             (is_vertical_page and not has_real_hangul)
             or not any_boxes
@@ -1056,19 +1883,35 @@ class OCRService:
             joined_manga = " ".join(combined_manga).strip()
             m_counts = analyze_text_script(joined_manga)
             non_ja_best = max((e.score for k, e in evals.items() if k != "ja"), default=0.0)
-            if (m_counts["kana"] >= 1 or (is_vertical_page and m_counts["cjk"] >= 2)) and non_ja_best < 0.40:
-                return "ja", "ja", manga_texts, cached_boxes, {}
+            if (m_counts["kana"] >= 1 or (is_vertical_page and m_counts["cjk"] >= 2)) and non_ja_best < 0.45:
+                return "ja", "ja", manga_texts, cached_boxes, {}, use_rapid
 
         if (best_eval is None or best_eval.score < 0.30) and ko_ev is not None and ko_ev.pure_english_signal:
-            return "en", "ko", ko_ev.per_bubble_text, cached_boxes, ko_ev.per_bubble_conf
+            return (
+                "en",
+                "ko",
+                ko_ev.per_bubble_text,
+                _accepted_page_boxes_for_eval(ko_ev),
+                ko_ev.per_bubble_conf,
+                use_rapid,
+            )
 
         if best_eval is not None and best_eval.score > 0.0:
             if best_eval.lang == "ja":
-                return "ja", "ja", {}, cached_boxes, {}
-            return best_eval.lang, best_eval.lang, best_eval.per_bubble_text, cached_boxes, best_eval.per_bubble_conf
+                return "ja", "ja", {}, cached_boxes, {}, use_rapid
+            return (
+                best_eval.lang,
+                best_eval.lang,
+                best_eval.per_bubble_text,
+                _accepted_page_boxes_for_eval(best_eval),
+                best_eval.per_bubble_conf,
+                use_rapid,
+            )
 
-        fallback_engine = "en" if self._get_easyocr_recognizer("en") is not None else "ko"
-        return "en", fallback_engine, {}, cached_boxes, {}
+        fallback_engine = "en"
+        if not use_rapid and self._get_easyocr_recognizer("en") is None:
+            fallback_engine = "ko"
+        return "en", fallback_engine, {}, cached_boxes, {}, use_rapid
 
     def process_bubbles(
         self,
@@ -1105,18 +1948,15 @@ class OCRService:
 
                 if source_lang == "ja":
                     raw_text = self._run_manga_ocr_crop(meta.crop, is_dark=_is_dark_crop(meta.crop))
-                    normalized = raw_text
+                    normalized = normalize_japanese_comic_text(raw_text)
                     page_boxes: List[List[int]] = []
                     ocr_conf: Optional[float] = None
+                    used_rapid = False
                 else:
-                    recog_lang = source_lang if source_lang in {"ko", "zh", "en"} else "en"
-                    if recog_lang == "en" and self._get_easyocr_recognizer("en") is None:
-                        if self._get_easyocr_recognizer("ko") is not None:
-                            recog_lang = "ko"
                     siblings = [b.bbox for j, b in enumerate(bubbles) if j != idx] + extra_list
-                    raw_text, page_boxes, ocr_conf = self._run_easyocr_crop_with_boxes(
+                    raw_text, page_boxes, ocr_conf, used_rapid = self._run_non_ja_crop_with_boxes(
                         meta,
-                        recog_lang,
+                        source_lang,
                         img_w,
                         img_h,
                         own_bbox=bubble.bbox,
@@ -1132,6 +1972,11 @@ class OCRService:
                 if not is_meaningful_text(normalized):
                     bubble.skipped = True
                     bubble.skip_reason = "empty_or_non_alphanumeric_ocr"
+                elif _is_low_confidence_garbled_ocr(
+                    raw_text, ocr_conf, bubble.confidence, source_lang, used_rapidocr=used_rapid
+                ):
+                    bubble.skipped = True
+                    bubble.skip_reason = "low_confidence_garbled_ocr"
                 else:
                     bubble.skipped = False
                     bubble.skip_reason = None
@@ -1159,12 +2004,20 @@ class OCRService:
         if not crop_metas:
             return round((time.perf_counter() - t0) * 1000.0, 2), None
 
-        detected_lang, engine_key, cached_texts, cached_boxes, cached_confs = self._detect_page_language_ko_ja_zh_en(
+        (
+            detected_lang,
+            engine_key,
+            cached_texts,
+            cached_boxes,
+            cached_confs,
+            probe_used_rapid,
+        ) = self._detect_page_language_ko_ja_zh_en(
             bubbles, crop_metas, img_w, img_h, extra_sibling_bboxes=extra_list
         )
 
         for idx, meta in crop_metas.items():
             bubble = bubbles[idx]
+            used_rapid = probe_used_rapid
             if idx in cached_texts and is_meaningful_text(cached_texts[idx]):
                 raw_text = cached_texts[idx]
                 keep_ja_boxes = _is_dark_crop(meta.crop) or _is_colored_white_text_crop(meta.crop)
@@ -1174,13 +2027,14 @@ class OCRService:
                 is_dark_ja = _is_dark_crop(meta.crop)
                 raw_text = self._run_manga_ocr_crop(meta.crop, is_dark=is_dark_ja)
                 # For light Japanese manga bubbles, match explicit 'ja' mode (empty ocr_boxes) so
-                # full-interior inpainting also removes small vertical furigana missed by CRAFT probes.
+                # full-interior inpainting also removes small vertical furigana missed by detector probes.
                 keep_ja_boxes = is_dark_ja or _is_colored_white_text_crop(meta.crop)
                 page_boxes = cached_boxes.get(idx, []) if keep_ja_boxes else []
                 ocr_conf = None
+                used_rapid = False
             else:
                 siblings = [b.bbox for j, b in enumerate(bubbles) if j != idx] + extra_list
-                raw_text, page_boxes, ocr_conf = self._run_easyocr_crop_with_boxes(
+                raw_text, page_boxes, ocr_conf, used_rapid = self._run_non_ja_crop_with_boxes(
                     meta,
                     engine_key,
                     img_w,
@@ -1189,7 +2043,12 @@ class OCRService:
                     sibling_bboxes=siblings,
                 )
 
-            normalized = normalize_english_comic_text(raw_text) if detected_lang == "en" else raw_text
+            if detected_lang == "en":
+                normalized = normalize_english_comic_text(raw_text)
+            elif detected_lang == "ja":
+                normalized = normalize_japanese_comic_text(raw_text)
+            else:
+                normalized = raw_text
             bubble.ocr_text = raw_text
             bubble.normalized_text = normalized
             bubble.ocr_boxes = page_boxes
@@ -1198,6 +2057,11 @@ class OCRService:
             if not is_meaningful_text(normalized):
                 bubble.skipped = True
                 bubble.skip_reason = "empty_or_non_alphanumeric_ocr"
+            elif _is_low_confidence_garbled_ocr(
+                raw_text, ocr_conf, bubble.confidence, detected_lang, used_rapidocr=used_rapid
+            ):
+                bubble.skipped = True
+                bubble.skip_reason = "low_confidence_garbled_ocr"
             else:
                 bubble.skipped = False
                 bubble.skip_reason = None

@@ -68,17 +68,7 @@ def warmup_ocr_engines(langs: Set[str]) -> None:
     if not langs:
         return
     print(f"[Warmup] Pre-loading OCR engines for languages: {sorted(langs)} ...")
-    need_craft = any(lang in {"ko", "en", "zh", "detect"} for lang in langs)
-    if need_craft:
-        ocr_service._get_easyocr_detector()
-    if "ja" in langs or "detect" in langs:
-        try:
-            ocr_service._get_manga_ocr()
-        except Exception as exc:
-            print(f"[Warmup] manga-ocr unavailable (will fallback if needed): {exc}")
-    rec_langs = {"ko", "en", "ja", "zh"} if "detect" in langs else (langs & {"ko", "en", "zh"})
-    for lang in sorted(rec_langs):
-        ocr_service._get_easyocr_recognizer(lang)
+    ocr_service.warmup(langs)
     print(f"[Warmup] OCR engines ready (RSS={get_process_memory_mb()} MB).")
 
 

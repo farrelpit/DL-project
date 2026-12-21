@@ -37,6 +37,7 @@ from backend.services.ocr import (
     has_interior_text_strokes,
     is_meaningful_text,
     normalize_english_comic_text,
+    normalize_japanese_comic_text,
 )
 from backend.services.pipeline import (
     _build_half_patch_rects,
@@ -103,6 +104,9 @@ def test_ocr_helpers() -> None:
 
     norm = normalize_english_comic_text("HOLD ON! I'M CALLING THE FBI RIGHT NOW!")
     assert norm == "Hold on! I'm calling the FBI right now!", f"Unexpected normalization: {norm}"
+
+    assert normalize_japanese_comic_text("「赫鱗躍動°載」") == "「赫鱗躍動・載」"
+    assert normalize_japanese_comic_text("気温は30°だった") == "気温は30°だった"
 
     # Auto-detect script classifier checks across KO / JA / ZH / EN
     assert analyze_text_script("今日こそ決着をつけるぞ！")["kana"] >= 5
@@ -392,6 +396,16 @@ def test_inpainting_rendering_and_api() -> None:
     assert bg_meta[1].pixels_inpainted > 0, "No text strokes masked in bubble #1"
     assert bg_meta[3].pixels_inpainted > 0, "No text strokes masked in dark bubble #3"
     assert bg_meta[4].pixels_inpainted == 0, "Skipped bubble #4 must NOT be inpainted"
+
+    # Borderless heavy black lettering tightly cropped on pure white canvas must stay light (is_dark=False)
+    bold_canvas = Image.new("RGB", (140, 260), (255, 255, 255))
+    d_bold = ImageDraw.Draw(bold_canvas)
+    for y_top in (25, 95, 165):
+        d_bold.rectangle([30, y_top, 110, y_top + 56], fill=(10, 10, 10))
+    bold_bubbles = [BubbleResult(id=1, bbox=[24, 20, 116, 228], confidence=0.83, translated_text="Tes", skipped=False)]
+    _, bold_meta, _ = inpainting_service.inpaint_bubbles(bold_canvas, bold_bubbles)
+    assert bold_meta[1].is_dark_bubble is False, f"Borderless dark lettering on white misclassified: {bold_meta[1]}"
+    assert bold_meta[1].pixels_inpainted > 10000, f"Borderless dark lettering not erased: {bold_meta[1]}"
 
     for b in bubbles:
         b.bg_color = bg_meta[b.id].bg_color_rgb

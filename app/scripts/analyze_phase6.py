@@ -21,18 +21,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 LIKERT_ITEMS: List[Tuple[str, str, str]] = [
-    ("q01_usability_ease", "Usability", "Q01: Kemudahan antarmuka & mulai pakai"),
-    ("q02_usability_controls", "Usability", "Q02: Kemudahan kontrol bahasa/model/overlay"),
-    ("q03_workflow_efficiency", "Workflow", "Q03: Efisiensi alur dibanding translate manual"),
-    ("q04_workflow_features", "Workflow", "Q04: Manfaat fitur Floating Bar/Auto-Translate/Seam"),
-    ("q05_prediction_interp", "Prediction Interpretation", "Q05: Kejelasan Debug Overlay & confidence"),
-    ("q06_visual_detection", "Visual Quality", "Q06: Ketepatan deteksi speech bubble"),
-    ("q07_visual_inpaint_render", "Visual Quality", "Q07: Kebersihan inpainting & kerapian render"),
-    ("q08_translation_clarity", "Usefulness", "Q08: Kejelasan & makna hasil terjemahan"),
-    ("q09_practical_usefulness", "Usefulness", "Q09: Manfaat praktis baca komik raw"),
-    ("q10_speed_acceptability", "Responsiveness", "Q10: Kesesuaian kecepatan proses (latency)"),
-    ("q11_tolerance_limitations", "Practical Suitability", "Q11: Memadai meski ada limitasi minor"),
-    ("q12_overall_satisfaction", "User Satisfaction", "Q12: Kepuasan keseluruhan & minat pakai ulang"),
+    ("q01_usability", "Usability", "Q1: Kemudahan antarmuka & penggunaan"),
+    ("q02_workflow", "Workflow", "Q2: Kepraktisan dibanding translate manual"),
+    ("q03_debug_interpretation", "Prediction Interpretation", "Q3: Kejelasan Mode Debug & skor"),
+    ("q04_detection_quality", "Visual Quality", "Q4: Ketepatan deteksi speech bubble"),
+    ("q05_visual_rendering", "Visual Quality", "Q5: Kebersihan teks & kerapian render"),
+    ("q06_usefulness", "Usefulness", "Q6: Pemahaman & manfaat terjemahan"),
+    ("q07_speed_comfort", "Speed / Practicality", "Q7: Kenyamanan waktu tunggu"),
+    ("q08_overall_satisfaction", "User Satisfaction", "Q8: Kepuasan & minat pakai ulang"),
 ]
 
 
@@ -189,7 +185,7 @@ def analyze_benchmark(benchmark_dir: Path, out_dir: Path, md_lines: List[str]) -
         labels = [s["model_id"] for s in stage_stats]
         stages = [
             ("Detection (YOLO)", "detect_ms", "#2563eb"),
-            ("OCR (MangaOCR/EasyOCR)", "ocr_ms", "#f59e0b"),
+            ("OCR (MangaOCR/RapidOCR)", "ocr_ms", "#f59e0b"),
             ("Translation (MT)", "translate_ms", "#10b981"),
             ("Inpainting (OpenCV)", "inpaint_ms", "#8b5cf6"),
             ("Rendering (PIL)", "render_ms", "#ec4899"),
@@ -310,12 +306,15 @@ def analyze_user_testing(ut_path: Path, out_dir: Path, md_lines: List[str]) -> N
     md_lines.append(f"## 3. Hasil User Testing (N = {len(rows)} Responden Nyata)\n")
 
     # Demographics summary
+    available_cols = set(rows[0].keys())
     for col, title in [
         ("role", "Peran Responden"),
         ("reading_frequency", "Frekuensi Baca Komik"),
         ("interface_tested", "Antarmuka Diuji"),
         ("device_mode", "Mode Perangkat"),
     ]:
+        if col not in available_cols:
+            continue
         counts = Counter((r.get(col) or "Tidak diisi").strip() for r in rows)
         summary = ", ".join(f"{k}: {v}" for k, v in counts.most_common())
         md_lines.append(f"- **{title}:** {summary}")
@@ -357,11 +356,12 @@ def analyze_user_testing(ut_path: Path, out_dir: Path, md_lines: List[str]) -> N
 
     md_lines.append("\n### Ringkasan Umpan Balik Kualitatif Responden\n")
     for col, heading in [
-        ("qual_best_aspect", "Aspek Paling Membantu"),
-        ("qual_errors_observed", "Kesalahan / Kegagalan Nyata yang Ditemui"),
-        ("qual_practical_limitations", "Keterbatasan Praktis Terbesar"),
+        ("qual_liked", "Hal yang Paling Disukai"),
+        ("qual_issues_found", "Kesalahan / Kekurangan yang Ditemui"),
         ("qual_suggestions", "Saran Perbaikan Utama"),
     ]:
+        if col not in available_cols:
+            continue
         md_lines.append(f"**{heading}:**")
         for r in rows:
             txt = (r.get(col) or "").strip()

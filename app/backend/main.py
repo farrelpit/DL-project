@@ -134,6 +134,7 @@ def health_check() -> HealthResponse:
         "fastapi": _pkg_version("fastapi"),
         "ultralytics": _pkg_version("ultralytics"),
         "torch": _pkg_version("torch"),
+        "rapidocr": _pkg_version("rapidocr"),
         "opencv": _pkg_version("opencv-python-headless"),
         "pillow": _pkg_version("pillow"),
     }

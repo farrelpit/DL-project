@@ -374,6 +374,31 @@ def _choose_ink_colors(bubble: BubbleResult | RerenderBubbleInput) -> Tuple[Tupl
     return (18, 20, 26), stroke
 
 
+_LATIN_RENDER_PUNCT_MAP = str.maketrans(
+    {
+        "\u30fb": " · ",
+        "\u3001": ", ",
+        "\u3002": ". ",
+        "\u300c": '"',
+        "\u300d": '"',
+        "\u300e": '"',
+        "\u300f": '"',
+        "\uff01": "!",
+        "\uff1f": "?",
+        "\uff1a": ":",
+        "\uff0c": ",",
+        "\uff0e": ".",
+        "\u3000": " ",
+    }
+)
+
+
+def _sanitize_render_text(text: str) -> str:
+    """Replace CJK punctuation absent from Latin comic fonts so glyphs never render as tofu boxes."""
+    cleaned = text.translate(_LATIN_RENDER_PUNCT_MAP)
+    return "\n".join(" ".join(line.split()) for line in cleaned.replace("\r\n", "\n").split("\n")).strip()
+
+
 class TextRendererService:
     """Renders translated text cleanly and readably into inpainted comic bubbles."""
 
@@ -397,7 +422,7 @@ class TextRendererService:
         for bubble in bubbles:
             if bubble.skipped:
                 continue
-            text = (bubble.translated_text or "").strip()
+            text = _sanitize_render_text(bubble.translated_text or "")
             if not text:
                 continue
 

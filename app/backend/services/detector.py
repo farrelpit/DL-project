@@ -906,6 +906,34 @@ class DetectorService:
                             )
                         )
 
+        # SAHI-style full-image overview pass for moderate strips/spreads (aspect <= 2.8):
+        # catches large/solid dark boxes that fall into a tile scale dead-zone while tiles preserve small/dense bubbles.
+        aspect = max(img_h / max(float(img_w), 1.0), img_w / max(float(img_h), 1.0))
+        if aspect <= 2.8:
+            full_results = model.predict(
+                source=rgb,
+                imgsz=imgsz,
+                conf=float(conf_threshold),
+                iou=DEFAULT_IOU_NMS,
+                device=device,
+                verbose=False,
+            )
+            if full_results and full_results[0].boxes is not None and len(full_results[0].boxes) > 0:
+                full_tile_idx = len(windows)
+                boxes = full_results[0].boxes
+                for coords, conf in zip(boxes.xyxy.cpu().tolist(), boxes.conf.cpu().tolist()):
+                    gx1 = max(0, min(img_w - 1, int(round(coords[0]))))
+                    gy1 = max(0, min(img_h - 1, int(round(coords[1]))))
+                    gx2 = max(gx1 + 1, min(img_w, int(round(coords[2]))))
+                    gy2 = max(gy1 + 1, min(img_h, int(round(coords[3]))))
+                    if (gx2 - gx1) >= 6 and (gy2 - gy1) >= 6:
+                        candidates.append(
+                            _TileCandidate(
+                                det=RawDetection(x1=gx1, y1=gy1, x2=gx2, y2=gy2, confidence=float(conf)),
+                                tile_idx=full_tile_idx,
+                            )
+                        )
+
         return self._merge_tile_detections(candidates)
 
     def detect(

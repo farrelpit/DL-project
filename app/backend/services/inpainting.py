@@ -143,8 +143,8 @@ def _segment_framed_interior(
         safe_interior = filled_local
 
     # Critical safety validation: if OCR detected text boxes, verify safe_interior actually
-    # encloses the real text (>= 75% of OCR text-box area). Prevents partial sub-regions on smoky
-    # clouds or panel-seam system windows from skipping real text erasure!
+    # encloses EVERY detected line (>= 75% overall AND >= 55% per line). Prevents wide text lines
+    # touching a bubble rim from pinching off a sub-region and leaving un-erased double text!
     if ocr_boxes:
         total_tb_area = 0
         covered_tb_area = 0
@@ -156,8 +156,11 @@ def _segment_framed_interior(
             box_area = (lx2 - lx1) * (ly2 - ly1)
             if box_area <= 0:
                 continue
+            cov_px = int(np.count_nonzero(safe_interior[ly1:ly2, lx1:lx2]))
+            if (cov_px / float(box_area)) < 0.55:
+                return None
             total_tb_area += box_area
-            covered_tb_area += int(np.count_nonzero(safe_interior[ly1:ly2, lx1:lx2]))
+            covered_tb_area += cov_px
         if total_tb_area > 0 and (covered_tb_area / float(total_tb_area)) < 0.75:
             return None
 
@@ -248,7 +251,7 @@ def _estimate_bg_from_pixels(
 
 
 def _estimate_borderless_background(roi_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, bool, float, float]:
-    """Estimate background color of a borderless/smoky bubble using dominant mode inside the inner ellipse."""
+    """Estimate background color of a borderless/smoky bubble using inner ellipse + perimeter topology check."""
     h, w = roi_bgr.shape[:2]
     yy, xx = np.ogrid[:h, :w]
     cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
@@ -260,7 +263,37 @@ def _estimate_borderless_background(roi_bgr: np.ndarray) -> Tuple[np.ndarray, np
         inner_mask = np.ones((h, w), dtype=bool)
 
     roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    return _estimate_bg_from_pixels(roi_bgr[inner_mask], roi_lab[inner_mask])
+    bg_bgr, bg_lab, is_dark, bg_mad, bg_p90 = _estimate_bg_from_pixels(roi_bgr[inner_mask], roi_lab[inner_mask])
+
+    # Guard against tightly-cropped bold borderless lettering (e.g. heavy black kanji on white paper)
+    # whose ink occupies >50% of the inner ellipse and fools the histogram peak into is_dark=True.
+    # True dark clouds/boxes block the outer perimeter from reaching the inner core (flood_reach ~0.00-0.05),
+    # whereas borderless text on a uniform canvas lets the perimeter canvas flood between glyphs (>=0.20).
+    t = min(3, h // 4, w // 4)
+    if t >= 1:
+        perim_mask = np.zeros((h, w), dtype=bool)
+        perim_mask[:t, :] = True
+        perim_mask[-t:, :] = True
+        perim_mask[:, :t] = True
+        perim_mask[:, -t:] = True
+
+        p_bgr, p_lab, p_dark, p_mad, _ = _estimate_bg_from_pixels(roi_bgr[perim_mask], roi_lab[perim_mask])
+        dist_to_perim = np.linalg.norm(roi_lab - p_lab[None, None, :], axis=2)
+        sim_thresh = max(24.0, p_mad * 2.5 + 16.0)
+        sim_u8 = (dist_to_perim <= sim_thresh).astype(np.uint8)
+        perim_unif = float(np.mean(sim_u8[perim_mask]))
+
+        if perim_unif >= 0.65:
+            _, cc_labels = cv2.connectedComponents(sim_u8, connectivity=4)
+            border_lbls = np.unique(cc_labels[perim_mask])
+            border_lbls = border_lbls[border_lbls > 0]
+            if border_lbls.size > 0:
+                conn_mask = np.isin(cc_labels, border_lbls)
+                flood_reach_inner = float(np.mean(conn_mask[inner_mask]))
+                if (p_dark != is_dark and flood_reach_inner >= 0.12) or flood_reach_inner >= 0.45:
+                    return _estimate_bg_from_pixels(roi_bgr[conn_mask], roi_lab[conn_mask])
+
+    return bg_bgr, bg_lab, is_dark, bg_mad, bg_p90
 
 
 def _clean_framed_bubble(
@@ -600,8 +633,20 @@ def _build_borderless_text_mask(
 
         touches_border = (cx <= 0) or (cy <= 0) or (cx + cw >= w) or (cy + ch >= h)
         if touches_border:
-            # Reject exterior white panel corners / frame bars touching the outer ROI edges
-            is_frame_or_corner = (cw >= w * 0.65) or (ch >= h * 0.65) or (area >= h * w * 0.14)
+            if is_dark:
+                # Reject exterior white panel corners / frame bars touching the outer ROI edges
+                is_frame_or_corner = (cw >= w * 0.65) or (ch >= h * 0.65) or (area >= h * w * 0.14)
+            else:
+                # On light borderless text (e.g. narrow vertical kanji columns), only reject full-span
+                # panel frame bars or large corner wedges, not centered glyphs clipping one edge.
+                touches_horiz = (cx <= 0) or (cx + cw >= w)
+                touches_vert = (cy <= 0) or (cy + ch >= h)
+                is_frame_or_corner = (
+                    (cw >= w * 0.88)
+                    or (ch >= h * 0.88)
+                    or (area >= h * w * 0.30)
+                    or (touches_horiz and touches_vert and area >= h * w * 0.14)
+                )
             if is_frame_or_corner:
                 continue
 
@@ -702,7 +747,7 @@ class InpaintingService:
             if roi.size == 0:
                 continue
 
-            bg_bgr, bg_lab, is_dark, bg_mad, _ = _estimate_borderless_background(roi)
+            bg_bgr, bg_lab, is_dark, bg_mad, bg_p90 = _estimate_borderless_background(roi)
             bg_rgb = [int(bg_bgr[2]), int(bg_bgr[1]), int(bg_bgr[0])]
             bg_lum = 0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2]
 
@@ -724,7 +769,17 @@ class InpaintingService:
             )
             pixels = int(np.count_nonzero(text_mask))
             if pixels > 0:
-                inpainted_roi = cv2.inpaint(roi, text_mask, inpaintRadius=6, flags=cv2.INPAINT_TELEA)
+                is_solid_canvas = (bg_mad < 4.5) and (bg_p90 < 10.5)
+                if is_solid_canvas:
+                    alpha = cv2.GaussianBlur(text_mask.astype(np.float32) / 255.0, (3, 3), 0)
+                    alpha = np.where(text_mask > 0, 1.0, alpha)[:, :, None]
+                    fill_layer = np.empty_like(roi, dtype=np.float32)
+                    fill_layer[:, :] = bg_bgr.astype(np.float32)
+                    inpainted_roi = (
+                        roi.astype(np.float32) * (1.0 - alpha) + fill_layer * alpha
+                    ).clip(0, 255).astype(np.uint8)
+                else:
+                    inpainted_roi = cv2.inpaint(roi, text_mask, inpaintRadius=6, flags=cv2.INPAINT_TELEA)
                 img_bgr[ry1:ry2, rx1:rx2] = inpainted_roi
 
             margin_x = max(4, int(round(box_w * 0.06)))

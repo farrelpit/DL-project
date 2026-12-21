@@ -15,7 +15,9 @@ opencv-python-headless>=4.10.0
 pillow>=10.4.0
 numpy>=1.26.0,<2.3.0
 
-# Multi-Language OCR Engines
+# Multi-Language OCR Engines (RapidOCR PP-OCRv5 primary for EN/KO/ZH + manga-ocr for JA + EasyOCR fallback)
+rapidocr>=3.10.0
+onnxruntime>=1.20.0
 manga-ocr>=0.1.14
 easyocr>=1.7.2
 
